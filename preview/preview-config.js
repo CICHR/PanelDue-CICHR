@@ -6,11 +6,14 @@ window.PANELDUE_PREVIEW_CONFIG = {
   position: { x: 133.0, y: 443.3, z: 35.2 },
   axes: ["X", "Y", "Z"],
   homed: { x: false, y: true, z: true },
+  activeTool: 0,
   temperatures: [
-    { type: "bed", index: 0, label: "Bed", icon: "bed", current: 61.2, active: 70, standby: 0 },
-    { type: "tool", index: 0, label: "Tool 0", icon: "nozzle", current: 100.0, active: 100, standby: 0 },
-    { type: "tool", index: 1, label: "Tool 1", icon: "nozzle", current: 100.0, active: 0, standby: 0 },
-    { type: "tool", index: 2, label: "Tool 2", icon: "nozzle", current: 100.0, active: 0, standby: 0 }
+    { type: "bed", index: 0, label: "Bed", icon: "bed", state: "active", current: 61.2, active: 70, standby: 0 },
+    { type: "tool", index: 0, label: "Tool 0", icon: "nozzle", state: "active", current: 248.6, active: 250, standby: 180 },
+    { type: "tool", index: 1, label: "Tool 1", icon: "nozzle", state: "standby", current: 179.8, active: 240, standby: 180 },
+    { type: "tool", index: 2, label: "Tool 2", icon: "nozzle", state: "off", current: 24.1, active: 0, standby: 0 },
+    { type: "tool", index: 3, label: "Tool 3", icon: "nozzle", state: "off", current: 23.9, active: 0, standby: 0 },
+    { type: "tool", index: 4, label: "Tool 4", icon: "nozzle", state: "fault", current: 2000.0, active: 0, standby: 0 }
   ],
   homeSlots: [
     { type: "empty" },
@@ -42,6 +45,18 @@ window.PANELDUE_PREVIEW_CONFIG = {
     { name: "Heater relay", value: 8 },
     { name: "Cabinet light", value: 20 }
   ],
+  // job.build as reported by RRF (bounding boxes in mm); current = object being printed
+  buildObjects: [
+    { name: "Bracket_left", x: [20, 95], y: [30, 90], cancelled: false },
+    { name: "Bracket_right", x: [110, 185], y: [30, 90], cancelled: false },
+    { name: "Gear_small", x: [200, 228], y: [40, 68], cancelled: false },
+    { name: "Clip", x: [232, 240], y: [42, 50], cancelled: false },
+    { name: "Clip", x: [244, 252], y: [42, 50], cancelled: false },
+    { name: "Clip", x: [232, 240], y: [54, 62], cancelled: false },
+    { name: "Cover_plate", x: [20, 140], y: [110, 175], cancelled: true },
+    { name: "Knob", x: [160, 190], y: [120, 150], cancelled: false }
+  ],
+  currentObject: 3,
   elapsed: "0:04:49",
   eta: "2h 5m",
   progress: 0,

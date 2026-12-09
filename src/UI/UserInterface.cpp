@@ -9,6 +9,7 @@
 
 #include <ctype.h>
 #include <cstdlib>
+#include <cmath>
 
 #include "Configuration.hpp"
 #include "FileManager.hpp"
@@ -27,6 +28,16 @@
 #include "Version.hpp"
 
 #include <General/SafeVsnprintf.h>
+#include <General/SafeStrtod.h>			// newlib strtof/atof can call malloc, whose heap overlaps ours
+
+// Quick page and macro files from any folder need the bigger user signature page of the SAM4S
+#if DISPLAY_X == 800 && SAM4S
+# define HAS_QUICK_PAGE		1
+#else
+# define HAS_QUICK_PAGE		0
+#endif
+#define HAS_FILAMENT_PAGE	HAS_QUICK_PAGE
+#define HAS_MESH_VIEW		HAS_QUICK_PAGE
 #include <General/SimpleMath.h>
 #include <General/String.h>
 #include <General/StringFunctions.h>
@@ -77,12 +88,19 @@ static SingleButton *changeCardButton;
 static TextButton *filenameButtons[NumDisplayedFiles];
 static TextButton *macroButtons[NumDisplayedMacros];
 static TextButton *controlPageMacroButtons[NumControlPageMacroButtons];
+#if DISPLAY_X != 800
 static String<controlPageMacroTextLength> controlPageMacroText[NumControlPageMacroButtons];
+#endif
 
 static PopupWindow *setTempPopup, *setRPMPopup, *movePopup, *extrudePopup, *fileListPopup, *macrosPopup, *fileDetailPopup, *baudPopup,
 		*volumePopup, *infoTimeoutPopup, *screensaverTimeoutPopup, *babystepAmountPopup, *feedrateAmountPopup, *areYouSurePopup, *keyboardPopup, *languagePopup, *coloursPopup, *screensaverPopup, *firmwareUpdatePopup;
 static StaticTextField *areYouSureTextField, *areYouSureQueryField;
 static DisplayField *emptyRoot, *baseRoot, *headerRoot, *commonRoot, *controlRoot, *printRoot, *messageRoot, *setupRoot;
+#if HAS_QUICK_PAGE
+static DisplayField *quickRoot = nullptr, *filamentsRoot = nullptr;
+static SingleButton *tabQuick = nullptr;
+#endif
+static SingleButton *tabFilaments = nullptr;
 static SingleButton *homeAllButton, *bedCompButton;
 #if DISPLAY_X == 800
 static VectorIconButton *homeButtons[MaxDisplayableAxes], *toolButtons[MaxSlots];
@@ -96,6 +114,7 @@ static float axisMaxVal = 0.0;
 static float axisMinValues[MaxTotalAxes] = { 0.0f };
 static float axisMaxValues[MaxTotalAxes] = { 0.0f };
 static float axisPositionValues[MaxTotalAxes] = { 0.0f };
+static bool quickTapReplay = false;		// running a Quick tile's own event after a short tap (Quick page only)
 #if DISPLAY_X == 800
 static BedMapField *moveBedMap = nullptr;
 static StaticTextField *moveToolField = nullptr;
@@ -123,9 +142,68 @@ static StaticTextField *printFanNameFields[MaxPrintFanControls] = { nullptr };
 static StaticTextField *printGpOutNameFields[MaxPrintGpOutControls] = { nullptr };
 
 static CompactPercentButton *homeAuxValues[MaxSlots] = { nullptr };
+static ModernPanelField *homeCardPanels[MaxSlots] = { nullptr };	// outline marks the active tool
 static HomeSlotPickerField *homeSlotPicker = nullptr;
 static PopupWindow *homeSlotPopup = nullptr;
 static size_t homeSlotBeingConfigured = MaxSlots;
+// Each Home card position (cell) shows one field set. Sets 0..numToolColsUsed-1 are the heaters in
+// automatic order (bed, tools, chamber), the rest are the fan/output/macro slots.
+static uint8_t homeCellOfSet[MaxSlots] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11 };
+// Heater set labels for the slot picker: 0x00..0x7F tool number, 0x80 | n bed n, 0xC0 | n chamber n,
+// with 0x20 added when there is more than one bed or chamber
+static uint8_t homeHeaterDesc[MaxSlots] = { 0 };
+#if HAS_QUICK_PAGE
+static constexpr size_t NumQuickTiles = FlashData::NumQuickSlots;
+static QuickTileButton *quickTiles[NumQuickTiles] = { nullptr };
+static size_t quickTileBeingConfigured = NumQuickTiles;
+// A filled Quick tile runs on release; held for QuickLongPressTime it opens the slot picker instead
+static constexpr uint32_t QuickLongPressTime = 600;
+static ButtonPress quickHold;
+static uint32_t quickHoldStart = 0;
+static bool quickHoldOpened = false;
+// Where a macro chosen in the macro browser goes: Home set n, 0x80 | n for Quick tile n
+static constexpr uint8_t MacroPickNone = 0xFF;
+static uint8_t macroPickTarget = MacroPickNone;
+
+struct QuickAction
+{
+	const char *label;
+	const char *command;
+	VectorIcon icon;
+};
+static const QuickAction quickActions[] =
+{
+	{ "Home all", "G28", VectorIcon::HomeAll },
+	{ "Probe bed", "G29", VectorIcon::BedMesh },
+	{ "Load mesh", "G29 S1", VectorIcon::BedMesh },
+	{ "Level bed", "G32", VectorIcon::BedMesh },
+	{ "Motors off", "M18", VectorIcon::MotorOff },
+	{ "Bed map", nullptr, VectorIcon::BedMesh },			// no command: opens the bed mesh view
+};
+// Picker labels: seven buttons share the 744 px row, so each label must stay under 92 px
+static const char* const quickActionLabels[] = { "Home all", "Probe", "Load", "Level", "Motors", "Bed map" };
+static constexpr uint8_t MeshMapSlotConfig = 0x60 | 5;		// Quick action 5 on a Home card
+static_assert(ARRAY_SIZE(quickActions) == ARRAY_SIZE(quickActionLabels), "Quick action tables differ");
+#endif
+#if HAS_FILAMENT_PAGE
+// Filaments page: tools with one extruder on the left, the folders of /filaments on the right
+static constexpr size_t MaxFilamentTools = FilamentPageField::MaxRows;
+static constexpr size_t MaxFilamentNames = FilamentPageField::MaxNames;
+static constexpr size_t MaxFilamentExtruders = 6;
+static FilamentPageField *filamentPage = nullptr;		// one field for all rows and names, to save RAM
+static VectorIconButton *filamentUnloadButton = nullptr;
+static StaticTextField *filamentHintField = nullptr;
+static String<20> filamentNames[MaxFilamentNames];
+static size_t numFilamentNames = 0, totalFilamentNames = 0;
+static int filamentListError = 0;
+static bool filamentListReceived = false;
+static String<20> extruderFilaments[MaxFilamentExtruders];
+static int filamentRowTool[MaxFilamentTools];
+static uint8_t filamentRowExtruder[MaxFilamentTools];
+static size_t numFilamentRows = 0, selectedFilamentRow = 0;
+static int pendingFilament = -1;
+static String<40> filamentHintText;
+#endif
 static int lastFanPercent[MaxPrintFanControls] = { 0 };
 static int lastGpOutPercent[MaxPrintGpOutControls] = { 0 };
 static uint8_t availableFanMask = 0;
@@ -134,10 +212,17 @@ static const char* const homeFanLabels[MaxPrintFanControls] = { "F0","F1","F2","
 static const char* const outputNames[MaxPrintGpOutControls] = { "Out0","Out1","Out2","Out3","Out4","Out5","Out6","Out7" };
 static String<20> fanNames[MaxPrintFanControls];
 static String<24> gpOutNames[MaxPrintGpOutControls];
-static String<40> homeMacroNames[8];
-static String<64> homeMacroFiles[8];
+static String<40> homeMacroFiles[8];		// root macros for the slot picker; the file name is also the label
 static uint8_t availableHomeMacroMask = 0;
-static const char* const extrusionFactorLabels[MaxSlots] = { "E0 ", "E1 ", "E2 ", "E3 ", "E4 ", "E5 ", "E6 ", "E7 ", "E8 ", "E9 ", "E10 ", "E11 " };
+// Thin space (2 px) instead of a normal space (7 px) so "E10 250%" fits the 109 px tuning button.
+static const char* const extrusionFactorLabels[MaxSlots] = {
+	"E0" THIN_SPACE, "E1" THIN_SPACE, "E2" THIN_SPACE, "E3" THIN_SPACE, "E4" THIN_SPACE, "E5" THIN_SPACE,
+	"E6" THIN_SPACE, "E7" THIN_SPACE, "E8" THIN_SPACE, "E9" THIN_SPACE, "E10" THIN_SPACE, "E11" THIN_SPACE };
+#if DISPLAY_X == 800
+// Axis readouts on Home and Print: "X 300.0" without " mm" so "X -1000.0" fits the 100 px fields.
+static const char* const axisPosLabels[] = { "X ", "Y ", "Z ", "U ", "V ", "W " };
+static_assert(ARRAY_SIZE(axisPosLabels) >= MaxDisplayableAxes, "axisPosLabels too short");
+#endif
 
 static StaticTextField *adjustPopupNameField = nullptr;
 static StaticTextField *adjustPopupValueField = nullptr;
@@ -165,6 +250,7 @@ static IntegerField *fpSizeField, *fpFilamentField, *filePopupTitleField;
 static ProgressBar *printProgressBar;
 static SingleButton *tabControl, *tabStatus, *tabMsg, *tabSetup;
 static ButtonBase *filesButton, *pauseButton, *resumeButton, *cancelButton, *babystepButton, *reprintButton;
+static ButtonBase *objectsButton = nullptr;		// Print page
 static TextField *timeLeftField, *zProbe;
 static TextField *fpNameField, *fpGeneratedByField, *fpLastModifiedField, *fpPrintTimeField;
 DrawDirect *fpThumbnail;
@@ -192,6 +278,27 @@ static ButtonPress currentExtrudeRatePress, currentExtrudeAmountPress;
 
 static String<machineNameLength> machineName;
 static String<printingFileLength> printingFile;
+
+// Top-bar name (machine name or the file being printed). On 800x480 it is fitted to the field,
+// so a long G-code file name ends in ".." instead of being cut through a letter at the edge.
+static const char * _ecv_array null nameFieldSource = nullptr;
+#if DISPLAY_X == 800
+static String<printingFileLength + 2> nameFieldText;
+#endif
+static void SetNameField(const char * _ecv_array s)
+{
+	nameFieldSource = s;
+#if DISPLAY_X == 800
+	const PixelNumber w = nameField->GetMaxX() + 1 - nameField->GetMinX();
+	DisplayField::GetTextWidth("", w);		// selects the default font for FitChars
+	bool truncated;
+	const size_t n = DisplayField::FitChars(s, w, truncated);
+	nameFieldText.printf("%.*s%s", (int)n, s, truncated ? ".." : "");
+	nameField->SetValue(nameFieldText.c_str(), true);
+#else
+	nameField->SetValue(s);
+#endif
+}
 static bool lastJobFileNameAvailable = false;
 static String<zprobeBufLength> zprobeBuf;
 static String<generatedByTextLength> generatedByText;
@@ -617,30 +724,34 @@ static const char* GetGpOutDisplayName(size_t outputIndex)
 
 static const char* GetHomeMacroDisplayName(size_t macroIndex)
 {
-	return (macroIndex < 8 && !homeMacroNames[macroIndex].IsEmpty()) ? homeMacroNames[macroIndex].c_str() : "Macro";
+	return (macroIndex < 8 && !homeMacroFiles[macroIndex].IsEmpty()) ? SkipDigitsAndUnderscore(homeMacroFiles[macroIndex].c_str()) : "Macro";
 }
 
 static void UpdateNotHomedSummary()
 {
 	if (homeNotHomedField == nullptr) { return; }
 	homeNotHomedText.copy("NOT HOMED:");
-	bool any = false;
-	OM::IterateAxesWhile([&any](OM::Axis*& axis, size_t)
+	size_t count = 0;
+	OM::IterateAxesWhile([&count](OM::Axis*& axis, size_t)
+	{
+		if (axis->visible && !axis->homed) { ++count; }
+		return true;
+	});
+	bool first = true;
+	OM::IterateAxesWhile([count, &first](OM::Axis*& axis, size_t)
 	{
 		if (axis->visible && !axis->homed)
 		{
-			homeNotHomedText.cat(" ");
+			// Up to four letters are spaced out; five or six run together so
+			// "NOT HOMED: XYZUVW" (220 px) still fits the 222 px field.
+			if (first || count <= 4) { homeNotHomedText.cat(" "); }
 			homeNotHomedText.cat(axis->letter);
-			any = true;
+			first = false;
 		}
 		return true;
 	});
-	if (!any) { homeNotHomedText.copy("ALL AXES HOMED"); }
+	if (count == 0) { homeNotHomedText.copy("ALL AXES HOMED"); }
 	homeNotHomedField->SetValue(homeNotHomedText.c_str());
-	if (homeMachineTitleField != nullptr)
-	{
-		homeMachineTitleField->SetValue(any ? "MACHINE" : "MACHINE POSITION");
-	}
 }
 
 static CompactPercentButton* FindCompactPercentButton(ButtonBase* button)
@@ -662,11 +773,26 @@ static CompactPercentButton* FindCompactPercentButton(ButtonBase* button)
 }
 #endif
 
+#if HAS_QUICK_PAGE
+static QuickTileButton* FindQuickTile(ButtonBase* button)
+{
+	for (QuickTileButton *t : quickTiles)
+	{
+		if (t != nullptr && t == button) { return t; }
+	}
+	return nullptr;
+}
+#endif
+
 static int GetAdjustableIntValue(ButtonBase* button)
 {
 #if DISPLAY_X == 800
 	CompactPercentButton* const compact = FindCompactPercentButton(button);
 	if (compact != nullptr) { return compact->GetValue(); }
+#endif
+#if HAS_QUICK_PAGE
+	QuickTileButton* const tile = FindQuickTile(button);
+	if (tile != nullptr) { return tile->GetValue(); }
 #endif
 	return static_cast<IntegerButton*>(button)->GetValue();
 }
@@ -678,6 +804,14 @@ static void SetAdjustableIntValue(ButtonBase* button, int value)
 	if (compact != nullptr)
 	{
 		compact->SetValue(value);
+		return;
+	}
+#endif
+#if HAS_QUICK_PAGE
+	QuickTileButton* const tile = FindQuickTile(button);
+	if (tile != nullptr)
+	{
+		tile->SetValue(value);
 		return;
 	}
 #endif
@@ -1159,6 +1293,7 @@ static void CreateFileActionPopup(const ColourScheme& colours)
 	fileDetailPopup->AddField(fpLastModifiedField);
 	fileDetailPopup->AddField(fpPrintTimeField);
 	fileDetailPopup->AddField(fpThumbnail);
+	fpThumbnail->SetParent(fileDetailPopup);
 
 	// Add the buttons
 	DisplayField::SetDefaultColours(colours.popupButtonTextColour, colours.popupButtonBackColour);
@@ -1167,7 +1302,330 @@ static void CreateFileActionPopup(const ColourScheme& colours)
 	fileDetailPopup->AddField(new IconButton(popupTopMargin + 10 * rowTextHeight, (2 * fileInfoPopupWidth)/3 + popupSideMargin, fileInfoPopupWidth/3 - 2 * popupSideMargin, IconTrash, evDeleteFile));
 }
 
+#if HAS_MESH_VIEW
+static BedMesh bedMesh;
+static PopupWindow *meshPopup = nullptr;
+static MeshViewField *meshView = nullptr;			// full-screen view
+static MeshViewField *meshPreview = nullptr;		// small map on the first Home card set to Bed map
+static size_t meshPreviewSlot = MaxSlots;
+static const char * _ecv_array meshStatus = "";
+static const char * const MeshReadingText = "Reading heightmap.csv..";
+static const char * const MeshProbingText = "Probing the bed..";
+static bool meshRequestedOnce = false;
+
+// heightmap.csv arrives in fragments of whole lines with the line ends turned into spaces
+static struct
+{
+	uint32_t index;							// heights read so far
+	uint16_t fileCols, fileRows;
+	uint8_t strideX, strideY;
+	bool headerDone;
+	float sum, sumSq;
+} meshReader;
+
+static void UpdateMeshFields()
+{
+	if (meshView != nullptr) { meshView->SetMesh(&bedMesh, meshStatus); }
+	if (meshPreview != nullptr)
+	{
+		// The Home card has room for a word or two
+		meshPreview->SetMesh(&bedMesh, (meshStatus == MeshReadingText) ? "Reading.." : (meshStatus == MeshProbingText) ? "Probing.." : "No mesh");
+	}
+}
+
+static void ResetBedMesh()
+{
+	bedMesh.valid = false;
+	bedMesh.cols = bedMesh.rows = 0;
+	bedMesh.probed = 0;
+	bedMesh.lowest = bedMesh.highest = bedMesh.mean = bedMesh.deviation = 0.0f;
+	meshReader.index = 0;
+	meshReader.fileCols = meshReader.fileRows = 0;
+	meshReader.headerDone = false;
+	meshReader.sum = meshReader.sumSq = 0.0f;
+}
+
+// Length of the field starting at p, up to the next comma, space or end
+static size_t MeshTokenLength(const char * _ecv_array p)
+{
+	size_t n = 0;
+	while (p[n] != 0 && p[n] != ',' && p[n] != ' ') { ++n; }
+	return n;
+}
+
+// First fragment: "RepRapFirmware height map file v2 generated at .., min error -0.084, max error 0.106, mean ..,
+// deviation ..", then "axis0,axis1,min0,max0,min1,max1,radius,spacing0,spacing1,num0,num1" and a line of values.
+// Version 1 files name the columns xmin, xmax, ymin, ymax, radius, xspacing/spacing, yspacing, xnum, ynum.
+static bool ParseBedMeshHeader(const char * _ecv_array &p)
+{
+	float extent = 0.0f;
+	for (const char *key : { "min error", "max error" })
+	{
+		const char * const q = strstr(p, key);
+		if (q != nullptr) { extent = max<float>(extent, fabsf(SafeStrtof(q + strlen(key)))); }
+	}
+	bedMesh.step = (extent > 0.0f) ? max<float>(extent / 120.0f, 0.0005f) : 0.005f;
+
+	const char *q = strstr(p, "axis0,");
+	if (q == nullptr) { q = strstr(p, "xmin,"); }
+	if (q == nullptr) { return false; }
+
+	// Which column holds what: min0, max0, min1, max1, spacing0, spacing1, num0, num1
+	static const char * const names[8][2] = { { "min0", "xmin" }, { "max0", "xmax" }, { "min1", "ymin" }, { "max1", "ymax" },
+											   { "spacing0", "xspacing" }, { "spacing1", "yspacing" }, { "num0", "xnum" }, { "num1", "ynum" } };
+	int column[8] = { -1, -1, -1, -1, -1, -1, -1, -1 };
+	int numNames = 0;
+	while (*q != 0 && *q != ' ')
+	{
+		const size_t len = MeshTokenLength(q);
+		for (size_t k = 0; k < 8; ++k)
+		{
+			for (const char *name : names[k])
+			{
+				if (strlen(name) == len && strncmp(q, name, len) == 0) { column[k] = numNames; }
+			}
+		}
+		if (len == 7 && strncmp(q, "spacing", 7) == 0) { column[4] = column[5] = numNames; }
+		++numNames;
+		q += len;
+		if (*q == ',') { ++q; }
+	}
+	while (*q == ' ') { ++q; }
+
+	float value[8] = { 0.0f };
+	for (int i = 0; i < numNames && *q != 0; ++i)
+	{
+		const size_t len = MeshTokenLength(q);
+		for (size_t k = 0; k < 8; ++k)
+		{
+			if (column[k] == i) { value[k] = SafeStrtof(q); }
+		}
+		q += len;
+		if (*q == ',') { ++q; }
+	}
+	p = q;
+
+	const int fileCols = (int)value[6], fileRows = (int)value[7];
+	if (fileCols < 2 || fileRows < 2 || fileCols > 1000 || fileRows > 1000) { return false; }
+	meshReader.fileCols = (uint16_t)fileCols;
+	meshReader.fileRows = (uint16_t)fileRows;
+	meshReader.strideX = (uint8_t)((fileCols + BedMesh::MaxSide - 1) / BedMesh::MaxSide);
+	meshReader.strideY = (uint8_t)((fileRows + BedMesh::MaxSide - 1) / BedMesh::MaxSide);
+	bedMesh.cols = (uint8_t)((fileCols + meshReader.strideX - 1) / meshReader.strideX);
+	bedMesh.rows = (uint8_t)((fileRows + meshReader.strideY - 1) / meshReader.strideY);
+	const float spacingX = (value[4] > 0.0f) ? value[4] : (value[1] - value[0]) / (float)(fileCols - 1);
+	const float spacingY = (value[5] > 0.0f) ? value[5] : (value[3] - value[2]) / (float)(fileRows - 1);
+	bedMesh.x0 = value[0];
+	bedMesh.y0 = value[2];
+	bedMesh.dx = max<float>(spacingX, 0.1f) * meshReader.strideX;
+	bedMesh.dy = max<float>(spacingY, 0.1f) * meshReader.strideY;
+	memset(bedMesh.z, BedMesh::Unprobed, sizeof(bedMesh.z));
+	meshReader.headerDone = true;
+	return true;
+}
+
+// Heights, one row per Y position from the lowest Y; RRF writes 0 without a decimal point for a point it did not probe
+static void ParseBedMeshHeights(const char * _ecv_array p)
+{
+	const uint32_t total = (uint32_t)meshReader.fileCols * meshReader.fileRows;
+	while (meshReader.index < total)
+	{
+		while (*p == ' ' || *p == ',') { ++p; }
+		if (*p == 0) { break; }
+		const size_t len = MeshTokenLength(p);
+		const uint32_t fx = meshReader.index % meshReader.fileCols, fy = meshReader.index / meshReader.fileCols;
+		if (!(len == 1 && *p == '0'))
+		{
+			const float z = SafeStrtof(p);
+			if (bedMesh.probed == 0 || z < bedMesh.lowest) { bedMesh.lowest = z; }
+			if (bedMesh.probed == 0 || z > bedMesh.highest) { bedMesh.highest = z; }
+			meshReader.sum += z;
+			meshReader.sumSq += z * z;
+			++bedMesh.probed;
+			if (fx % meshReader.strideX == 0 && fy % meshReader.strideY == 0)
+			{
+				const int count = (int)lroundf(z / bedMesh.step);
+				bedMesh.z[(fy / meshReader.strideY) * bedMesh.cols + fx / meshReader.strideX] = (int8_t)constrain<int>(count, -127, 127);
+			}
+		}
+		++meshReader.index;
+		p += len;
+	}
+}
+
+// Open the full-screen mesh view and read the height map again
+static void OpenMeshView()
+{
+	if (meshPopup == nullptr) { return; }
+	RequestBedMesh();						// first, so the popup is drawn once with the right status
+	mgr.SetPopup(meshPopup, 0, 0);
+}
+
+static void CreateMeshPopup(const ColourScheme& colours)
+{
+	meshPopup = new StandardPopupWindow(movePopupHeight, movePopupWidth, colours.popupBackColour,
+			colours.popupBorderColour, colours.popupTextColour, colours.buttonImageBackColour, "BED MESH", 12);
+	// Text, button fill, label colour; unprobed points use the pressed colour
+	DisplayField::SetDefaultColours(colours.popupTextColour, colours.popupButtonBackColour,
+			colours.labelTextColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
+	meshView = new MeshViewField(64, 14, movePopupWidth - 28, movePopupHeight - 78, evMeshView, false,
+			colours.popupBackColour, colours.popupInfoBackColour, colours.accentColour);
+	meshPopup->AddField(meshView);
+	UpdateMeshFields();
+	DisplayField::SetDefaultColours(colours.buttonTextColour, colours.buttonTextBackColour, colours.buttonBorderColour, 0,
+			colours.buttonPressedBackColour, 0, colours.pal);
+}
+#endif
+
 // Create the "Are you sure?" popup
+#if DISPLAY_X == 800
+// Cancel objects. job.build.objects as reported by RRF when the slicer labels
+// objects (or the file has M486 S lines). Bounds are written as they arrive and only
+// counted as valid once all four were seen in the same response.
+const size_t MaxBuildObjects = 20;				// RAM: 40 bytes per object
+static ObjectBox buildObjects[MaxBuildObjects];
+static String<23> buildObjectNames[MaxBuildObjects];
+static uint8_t buildObjectBoundsSeen[MaxBuildObjects];
+static size_t numBuildObjects = 0;
+static bool buildObjectsArraySeen = false;
+static bool buildCurrentObjectSeen = false;
+static int currentBuildObject = -1;
+static int selectedBuildObject = -1;
+static int objectToCancel = -1;
+
+static PopupWindow *objectsPopup = nullptr;
+static ObjectMapField *objectsPlateMap = nullptr, *objectsZoomMap = nullptr;
+static StaticTextField *objectsInfoField = nullptr;
+static ButtonBase *objectsCancelButton = nullptr;
+static String<64> objectsInfoText;
+static String<64> objectsConfirmText;
+
+// Push the object list, selection and plate size to the two maps, aim the zoom view
+// and refresh the info line and Cancel button.
+static void UpdateObjectsView()
+{
+	if (objectsPopup == nullptr)
+	{
+		return;
+	}
+	if (selectedBuildObject >= (int)numBuildObjects)
+	{
+		selectedBuildObject = -1;
+	}
+
+	size_t xi = 0, yi = 1;
+	FindAxisIndexByLetter('X', xi);
+	FindAxisIndexByLetter('Y', yi);
+	float xmin = axisMinValues[xi], xmax = axisMaxValues[xi];
+	float ymin = axisMinValues[yi], ymax = axisMaxValues[yi];
+	if (xmax <= xmin + 0.01f) { xmin = 0.0f; xmax = 300.0f; }
+	if (ymax <= ymin + 0.01f) { ymin = 0.0f; ymax = 300.0f; }
+
+	for (ObjectMapField *m : { objectsPlateMap, objectsZoomMap })
+	{
+		m->SetObjects(buildObjects, numBuildObjects);
+		m->SetSelected(selectedBuildObject);
+		m->SetCurrent(currentBuildObject);
+		m->SetPlate(xmin, xmax, ymin, ymax);
+	}
+	objectsPlateMap->SetView(xmin, xmax, ymin, ymax);
+
+	// Zoom: centred on the selected object, or the one printing now, at least 40mm across
+	const int focus = (selectedBuildObject >= 0) ? selectedBuildObject : currentBuildObject;
+	if (focus >= 0 && focus < (int)numBuildObjects && buildObjects[focus].valid)
+	{
+		const ObjectBox& b = buildObjects[focus];
+		const float cx = (b.xMin + b.xMax) * 0.5f, cy = (b.yMin + b.yMax) * 0.5f;
+		const float halfY = max(20.0f, max(b.xMax - b.xMin, b.yMax - b.yMin) * 1.25f);
+		const float halfX = halfY * (float)(objectsZoomMap->GetMaxX() - objectsZoomMap->GetMinX())
+										/ (float)(objectsZoomMap->GetMaxY() - objectsZoomMap->GetMinY());
+		objectsZoomMap->SetView(cx - halfX, cx + halfX, cy - halfY, cy + halfY);
+	}
+	else
+	{
+		objectsZoomMap->SetView(xmin, xmax, ymin, ymax);
+	}
+
+	bool canCancel = false;
+	if (numBuildObjects == 0)
+	{
+		objectsInfoText.copy("No labelled objects in this job");
+	}
+	else if (selectedBuildObject < 0)
+	{
+		objectsInfoText.printf("%u objects - tap one to select it", (unsigned int)numBuildObjects);
+	}
+	else
+	{
+		const bool cancelled = buildObjects[selectedBuildObject].cancelled;
+		const char * const name = buildObjectNames[selectedBuildObject].c_str();
+		const char * const state = cancelled ? " - cancelled" : (selectedBuildObject == currentBuildObject) ? " - printing" : "";
+		// A long object name is shortened with ".." so the state text stays visible in the 368 px line.
+		objectsInfoText.printf("#%d ", selectedBuildObject);
+		// The two-argument GetTextWidth selects the default font, which FitChars then measures in.
+		const PixelNumber fixedWidth = DisplayField::GetTextWidth(objectsInfoText.c_str(), 9999)
+				+ DisplayField::GetTextWidth(state, 9999) + 4;
+		bool truncated;
+		const size_t nameLen = DisplayField::FitChars(name, (fixedWidth < 368) ? 368 - fixedWidth : 0, truncated);
+		objectsInfoText.catf("%.*s%s%s", (int)nameLen, name, truncated ? ".." : "", state);
+		canCancel = !cancelled;
+	}
+	objectsInfoField->SetValue(objectsInfoText.c_str(), true);
+	objectsPopup->Show(objectsCancelButton, canCancel);
+}
+
+// Full-screen object picker: whole plate on the left, zoom on the right, and a bottom bar
+// with previous/next, the selected object and the Cancel button.
+static void CreateObjectsPopup(const ColourScheme& colours)
+{
+	objectsPopup = new StandardPopupWindow(movePopupHeight, movePopupWidth, colours.popupBackColour,
+			colours.popupBorderColour, colours.popupTextColour, colours.buttonImageBackColour, nullptr, 12);
+	DisplayField::SetDefaultColours(colours.stopButtonTextColour, colours.stopButtonBackColour,
+			colours.stopButtonBackColour, 0, colours.stopButtonBackColour, 0, colours.pal);
+	objectsPopup->AddField(new VectorIconButton(8, 20, 164, 40, VectorIcon::Stop, evEmergencyStop, "STOP", DEFAULT_FONT, 0));
+	DisplayField::SetDefaultColours(colours.popupTextColour, colours.popupBackColour);
+	objectsPopup->AddField(new StaticTextField(17, 220, 350, TextAlignment::Centre, "CANCEL OBJECTS"));
+
+	DisplayField::SetDefaultColours(colours.labelTextColour, colours.buttonTextBackColour);
+	objectsPopup->AddField(new StaticTextField(64, 26, 200, TextAlignment::Left, "PLATE"));
+	objectsPopup->AddField(new StaticTextField(64, 364, 200, TextAlignment::Left, "ZOOM"));
+
+	// Map colours: dark plate, grey parts, blue selection, green outline on the part being
+	// printed, red cross on cancelled parts. Text and plain outlines use the label colour.
+	DisplayField::SetDefaultColours(colours.labelTextColour, colours.buttonTextBackColour,
+			colours.popupBorderColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
+	objectsPlateMap = new ObjectMapField(88, 26, 306, 310, evSelectObject, colours.popupInfoBackColour,
+			colours.buttonPressedBackColour, colours.heaterStandbyColour, colours.standbyBackColour,
+			colours.accentColour, colours.heaterFaultColour, colours.errorBackColour);
+	objectsZoomMap = new ObjectMapField(88, 364, 410, 310, evSelectObject, colours.popupInfoBackColour,
+			colours.buttonPressedBackColour, colours.heaterStandbyColour, colours.standbyBackColour,
+			colours.accentColour, colours.heaterFaultColour, colours.errorBackColour);
+	objectsPopup->AddField(objectsPlateMap);
+	objectsPopup->AddField(objectsZoomMap);
+	objectsPopup->AddField(new ModernPanelField(56, 14, 330, 352, colours.buttonTextBackColour, colours.popupBorderColour, 14));
+	objectsPopup->AddField(new ModernPanelField(56, 352, 434, 352, colours.buttonTextBackColour, colours.popupBorderColour, 14));
+
+	// Bottom bar
+	DisplayField::SetDefaultColours(colours.popupButtonTextColour, colours.popupButtonBackColour,
+			colours.popupBorderColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
+	objectsPopup->AddField(new VectorIconButton(422, 26, 56, 44, VectorIcon::ArrowLeft, evObjectStep, nullptr, DEFAULT_FONT, -1));
+	objectsPopup->AddField(new VectorIconButton(422, 88, 56, 44, VectorIcon::ArrowRight, evObjectStep, nullptr, DEFAULT_FONT, 1));
+	DisplayField::SetDefaultColours(colours.popupTextColour, colours.buttonTextBackColour);
+	objectsInfoText.copy("No labelled objects in this job");
+	objectsInfoField = new StaticTextField(434, 156, 368, TextAlignment::Left, objectsInfoText.c_str());
+	objectsPopup->AddField(objectsInfoField);
+	DisplayField::SetDefaultColours(colours.stopButtonTextColour, colours.stopButtonBackColour,
+			colours.stopButtonBackColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
+	objectsCancelButton = new VectorIconButton(422, 534, 240, 44, VectorIcon::Close, evCancelObject, "Cancel object", DEFAULT_FONT, 0);
+	objectsPopup->AddField(objectsCancelButton);
+	objectsCancelButton->Show(false);
+	objectsPopup->AddField(new ModernPanelField(414, 14, 772, 60, colours.buttonTextBackColour, colours.popupBorderColour, 14));
+
+	DisplayField::SetDefaultColours(colours.buttonTextColour, colours.buttonTextBackColour, colours.buttonBorderColour, 0,
+			colours.buttonPressedBackColour, 0, colours.pal);
+}
+#endif
+
 static void CreateAreYouSurePopup(const ColourScheme& colours)
 {
 	areYouSurePopup = new PopupWindow(areYouSurePopupHeight, areYouSurePopupWidth, colours.popupBackColour, colours.popupBorderColour);
@@ -1296,6 +1754,145 @@ static const char* _ecv_array const *GetKeyboardLayout(uint32_t language)
     return keyboardLayouts[language];
 }
 
+#if DISPLAY_X == 800
+// Keyboard. Console fields that exist only while the keyboard is shown,
+// and the parts that move when it is hidden.
+static ButtonBase *consoleKeyOnlyFields[3] = { nullptr };	// Shift, Backspace, Space
+static ModernPanelField *consoleCommandPanel = nullptr;
+static VectorIconButton *consoleKeyboardToggle = nullptr;
+static bool consoleKeyboardVisible = true;
+static void ApplyConsoleKeyboardLayout();
+
+// Add the five key rows to 'win' with the top left key at (left, top). Rows 0-2 are
+// character rows, row 3 is [Shift][10 characters][Backspace] and the bottom row is
+// [hide][history up][history down][space][Enter].
+static void AddKeyboardKeys(Window& win, PixelNumber left, PixelNumber top, CharButtonRow *rows[4],
+		const char* _ecv_array const *layout, const ColourScheme& colours, event_t hideEvent,
+		ButtonBase *keyOnly[3], VectorIconButton **hideButton)
+{
+	DisplayField::SetDefaultColours(colours.popupButtonTextColour, colours.popupButtonBackColour);
+	for (size_t i = 0; i < 4; ++i)
+	{
+		const PixelNumber column = (i == 2) ? left + kbKeyHStep/2		// 11 keys, centred
+								: (i == 3) ? left + kbKeyHStep			// 10 keys between Shift and Backspace
+								: left;
+		rows[i] = new CharButtonRow(top + i * kbKeyVStep, column, kbKeyWidth, kbKeyHStep, layout[i], evKey);
+		rows[i]->SetHeight(kbKeyHeight);
+		win.AddField(rows[i]);
+	}
+
+	const PixelNumber shiftRowY = top + 3 * kbKeyVStep;
+	const PixelNumber bottomY = top + 4 * kbKeyVStep;
+	DisplayField::SetDefaultColours(colours.popupButtonTextColour, colours.buttonImageBackColour);
+	VectorIconButton * const shift = new VectorIconButton(shiftRowY, left, kbKeyWidth, kbKeyHeight, VectorIcon::Shift, evShift, nullptr, DEFAULT_FONT, 0);
+	VectorIconButton * const backspace = new VectorIconButton(shiftRowY, left + kbWidth - kbKeyWidth, kbKeyWidth, kbKeyHeight, VectorIcon::Backspace, evBackspace, nullptr, DEFAULT_FONT, 0);
+	VectorIconButton * const hide = new VectorIconButton(bottomY, left, kbHideWidth, kbKeyHeight, VectorIcon::KeyboardHide, hideEvent, nullptr, DEFAULT_FONT, 0);
+	PixelNumber x = left + kbHideWidth + kbKeyGap;
+	win.AddField(new VectorIconButton(bottomY, x, kbKeyWidth, kbKeyHeight, VectorIcon::ArrowUp, evUp, nullptr, DEFAULT_FONT, 0));
+	x += kbKeyHStep;
+	win.AddField(new VectorIconButton(bottomY, x, kbKeyWidth, kbKeyHeight, VectorIcon::ArrowDown, evDown, nullptr, DEFAULT_FONT, 0));
+	x += kbKeyHStep;
+	DisplayField::SetDefaultColours(colours.popupButtonTextColour, colours.popupButtonBackColour);
+	TextButton * const space = new TextButton(bottomY, x, kbSpaceWidth, "", evKey, (int)' ');
+	space->SetHeight(kbKeyHeight);
+	x += kbSpaceWidth + kbKeyGap;
+
+	// Enter is the primary action: accent fill with dark text, light flash while pressed
+	DisplayField::SetDefaultColours(colours.defaultBackColour, colours.accentColour, colours.accentColour, 0,
+			colours.labelTextColour, 0, colours.pal);
+	win.AddField(new VectorIconButton(bottomY, x, kbEnterWidth, kbKeyHeight, VectorIcon::Enter, evSendKeyboardCommand, "Enter", DEFAULT_FONT, 0));
+	DisplayField::SetDefaultColours(colours.buttonTextColour, colours.buttonTextBackColour, colours.buttonBorderColour, 0,
+			colours.buttonPressedBackColour, 0, colours.pal);
+
+	win.AddField(shift);
+	win.AddField(backspace);
+	win.AddField(space);
+	win.AddField(hide);
+	keyOnly[0] = shift;
+	keyOnly[1] = backspace;
+	keyOnly[2] = space;
+	*hideButton = hide;
+}
+
+// Create the pop-up keyboard used to edit the value of an M291 S4-S7 alert
+static void CreateKeyboardPopup(uint32_t language, ColourScheme colours)
+{
+	static_assert(ARRAY_SIZE(keyboardLayouts) >= NumLanguages, "Wrong number of keyboard entries");
+
+	// No title or close button: the hide key in the bottom row cancels the edit
+	keyboardPopup = new PopupWindow(keyboardPopupHeight, keyboardPopupWidth, colours.defaultBackColour, colours.popupBorderColour);
+	const PixelNumber left = (keyboardPopupWidth - kbWidth)/2;
+
+	DisplayField::SetDefaultColours(colours.popupInfoTextColour, colours.buttonTextBackColour);
+	popupUserCommandField = new TextField(keyboardTopMargin + (kbBarHeight - rowTextHeight)/2, left + 12, kbWidth - 24, TextAlignment::Left, nullptr, "_");
+	popupUserCommandField->SetLabel(userCommandBuffers[currentUserCommandBuffer].c_str());
+	keyboardPopup->AddField(popupUserCommandField);
+	keyboardPopup->AddField(new ModernPanelField(keyboardTopMargin, left, kbWidth, kbBarHeight, colours.buttonTextBackColour, colours.buttonBorderColour, 10));
+
+	currentKeyboard = GetKeyboardLayout(language);
+	ButtonBase *keyOnly[3];
+	VectorIconButton *hide;
+	AddKeyboardKeys(*keyboardPopup, left, keyboardTopMargin + kbBarHeight + kbKeyGap, keyboardRows, currentKeyboard, colours, evCancel, keyOnly, &hide);
+
+	keyboardDataHandler = SendGcode;
+}
+
+// Add the keyboard directly to the Console page. Because it is part of messageRoot,
+// the left navigation rail stays usable.
+static void CreateConsoleKeyboardFields(uint32_t language, const ColourScheme& colours)
+{
+	consoleCurrentKeyboard = GetKeyboardLayout(language);
+
+	DisplayField::SetDefaultColours(colours.popupInfoTextColour, colours.buttonTextBackColour);
+	userCommandField = new TextField(consoleBarTop + (kbBarHeight - rowTextHeight)/2, consoleKbLeft + 12, kbWidth - 24, TextAlignment::Left, nullptr, "_");
+	userCommandField->SetLabel(userCommandBuffers[currentUserCommandBuffer].c_str());
+	mgr.AddField(userCommandField);
+	mgr.AddField(consoleCommandPanel = new ModernPanelField(consoleBarTop, consoleKbLeft, kbWidth, kbBarHeight,
+			colours.buttonTextBackColour, colours.buttonBorderColour, 10));
+
+	AddKeyboardKeys(mgr, consoleKbLeft, consoleKbTop, consoleKeyboardRows, consoleCurrentKeyboard, colours, evKeyboard,
+			consoleKeyOnlyFields, &consoleKeyboardToggle);
+	ApplyConsoleKeyboardLayout();			// the message rows already exist; put them where the keyboard state wants them
+}
+
+// Lay out the Console page for the current keyboard state. Shown: command line above the
+// keys and the newest log rows above that. Hidden: the whole log is visible and the command
+// line takes the space bar's place, so history, Enter and the keyboard button stay put.
+static void ApplyConsoleKeyboardLayout()
+{
+	const bool kb = consoleKeyboardVisible;
+	for (CharButtonRow *r : consoleKeyboardRows)
+	{
+		r->Show(kb);
+	}
+	for (ButtonBase *b : consoleKeyOnlyFields)
+	{
+		b->Show(kb);
+	}
+	consoleKeyboardToggle->SetIcon(kb ? VectorIcon::KeyboardHide : VectorIcon::Keyboard);
+
+	const PixelNumber barLeft = kb ? consoleKbLeft : consoleKbLeft + kbHideWidth + kbKeyGap + 2 * kbKeyHStep;
+	const PixelNumber barTop = kb ? consoleBarTop : consoleKbBottomRowY;
+	const PixelNumber barWidth = kb ? kbWidth : kbSpaceWidth;
+	consoleCommandPanel->SetPositionAndWidth(barLeft, barWidth);
+	consoleCommandPanel->SetPosition(barLeft, barTop);
+	userCommandField->SetPositionAndWidth(barLeft + 12, barWidth - 24);
+	userCommandField->SetPosition(barLeft + 12, barTop + (kbBarHeight - rowTextHeight)/2);
+
+	const unsigned int firstShown = kb ? numMessageRows - numMessageRowsWithKeyboard : 0;
+	for (unsigned int r = 0; r < numMessageRows; ++r)
+	{
+		const bool show = (r >= firstShown);
+		const PixelNumber y = firstMessageRow + (show ? r - firstShown : 0) * rowTextHeight;
+		messageTimeFields[r]->Show(show);
+		messageTimeFields[r]->SetPosition(messageTimeFields[r]->GetMinX(), y);
+		messageTextFields[r]->Show(show);
+		messageTextFields[r]->SetPosition(messageTextFields[r]->GetMinX(), y);
+	}
+}
+
+#else
+
 // Create the pop-up keyboard
 static void CreateKeyboardPopup(uint32_t language, ColourScheme colours)
 {
@@ -1357,78 +1954,6 @@ static void CreateKeyboardPopup(uint32_t language, ColourScheme colours)
 	keyboardDataHandler = SendGcode;
 }
 
-#if DISPLAY_X == 800
-// Add a permanently-visible keyboard directly to the Console page. Because it
-// is part of messageRoot, the left navigation rail remains fully clickable.
-static void CreateConsoleKeyboardFields(uint32_t language, const ColourScheme& colours)
-{
-	consoleCurrentKeyboard = GetKeyboardLayout(language);
-	const PixelNumber baseX = mainContentLeft;
-	const PixelNumber baseY = consoleKeyboardY;
-	const PixelNumber localWidth = mainContentWidth;
-
-	DisplayField::SetDefaultColours(colours.popupInfoTextColour, colours.popupInfoBackColour);
-	userCommandField = new TextField(baseY + 4,
-			baseX + popupSideMargin, localWidth - 2*popupSideMargin, TextAlignment::Left, nullptr, "_");
-	userCommandField->SetLabel(userCommandBuffers[currentUserCommandBuffer].c_str());
-	mgr.AddField(userCommandField);
-
-	// Larger fixed keys for finger typing. We keep the 19x21 font, so every
-	// character remains safely inside the rounded key with no font clipping.
-	PixelNumber row = baseY + 35;
-	for (size_t i = 0; i < 4; ++i)
-	{
-		DisplayField::SetDefaultColours(colours.popupButtonTextColour, colours.popupButtonBackColour);
-		const PixelNumber column = baseX + popupSideMargin + (i * consoleKeyHStep)/3;
-		consoleKeyboardRows[i] = new CharButtonRow(row, column, consoleKeyWidth, consoleKeyHStep, consoleCurrentKeyboard[i], evKey);
-		consoleKeyboardRows[i]->SetHeight(consoleKeyHeight);
-		mgr.AddField(consoleKeyboardRows[i]);
-		DisplayField::SetDefaultColours(colours.popupButtonTextColour, colours.buttonImageBackColour);
-		switch (i)
-		{
-		case 0:
-		{
-			IconButton * const b = new IconButton(row, baseX + localWidth - popupSideMargin - 58, 58, IconBackspace, evBackspace);
-			b->SetHeight(consoleKeyHeight);
-			mgr.AddField(b);
-			break;
-		}
-		case 2:
-		{
-			TextButton * const b = new TextButton(row, baseX + localWidth - popupSideMargin - 68, 68, UP_ARROW, evUp);
-			b->SetHeight(consoleKeyHeight);
-			mgr.AddField(b);
-			break;
-		}
-		case 3:
-		{
-			TextButton * const b = new TextButton(row, baseX + localWidth - popupSideMargin - 68, 68, DOWN_ARROW, evDown);
-			b->SetHeight(consoleKeyHeight);
-			mgr.AddField(b);
-			break;
-		}
-		default: break;
-		}
-		row += consoleKeyVStep;
-	}
-
-	const PixelNumber keyGap = consoleKeyHStep - consoleKeyWidth;
-	const PixelNumber wideKeyButtonWidth = (localWidth - 2*popupSideMargin - 2*keyGap)/5;
-	DisplayField::SetDefaultColours(colours.popupButtonTextColour, colours.popupButtonBackColour);
-	TextButton * const shift = new TextButton(row, baseX + popupSideMargin, wideKeyButtonWidth, "Shift", evShift, 0);
-	shift->SetHeight(consoleKeyHeight);
-	mgr.AddField(shift);
-	TextButton * const space = new TextButton(row, baseX + popupSideMargin + wideKeyButtonWidth + keyGap,
-			2*wideKeyButtonWidth, "", evKey, (int)' ');
-	space->SetHeight(consoleKeyHeight);
-	mgr.AddField(space);
-	DisplayField::SetDefaultColours(colours.popupButtonTextColour, colours.buttonImageBackColour);
-	IconButton * const enter = new IconButton(row, baseX + popupSideMargin + 3*wideKeyButtonWidth + 2*keyGap,
-			wideKeyButtonWidth, IconEnter, evSendKeyboardCommand);
-	enter->SetHeight(consoleKeyHeight);
-	mgr.AddField(enter);
-}
-
 #endif
 
 // Create the babystep popup
@@ -1447,21 +1972,44 @@ static void CreateBabystepPopup(const ColourScheme& colours)
 }
 
 #if DISPLAY_X == 800
+// 86 px cards: the A/S chips end at y+83, so the 1 px outline at y+85 is never painted over.
+// Three rows with 6 px gaps end at y 333, above the machine card at 340.
+const PixelNumber HomeCardHeight = 86;
+const PixelNumber HomeCardRowGap = 6;
+
 static PixelNumber HomeCardWidth()
 {
 	const PixelNumber innerWidth = mainContentWidth - 32;
 	return (innerWidth - 3 * 8) / 4;
 }
 
+// Print page tuning grid: six 109 px columns (avail 103 px of text) so "SPD 250%" and
+// "E10 250%" fit; two rows hold SPD plus 11 extruders.
+static void PlaceTuningButton(IntegerButton *b, size_t cell)
+{
+	const PixelNumber pageLeft = mainContentLeft + 16;
+	const PixelNumber gap = 5;
+	const PixelNumber w = (mainContentWidth - 32 - 5 * gap) / 6;
+	const PixelNumber x = pageLeft + (PixelNumber)(cell % 6u) * (w + gap);
+	b->SetPositionAndWidth(x, w);
+	b->SetPosition(x, 259 + (PixelNumber)(cell / 6u) * 30);
+	b->SetHeight(28);
+}
+
 static PixelNumber HomeCardX(size_t slot)
 {
 	const PixelNumber cardWidth = HomeCardWidth();
-	return mainContentLeft + 16 + (slot % 4) * (cardWidth + 8);
+	return mainContentLeft + 16 + (homeCellOfSet[slot] % 4) * (cardWidth + 8);
 }
 
 static PixelNumber HomeCardY(size_t slot)
 {
-	return 64 + (slot / 4) * (84 + 8);
+	return 64 + (homeCellOfSet[slot] / 4) * (HomeCardHeight + HomeCardRowGap);
+}
+
+static uint8_t HomeSetConfig(size_t slot)
+{
+	return nvData.GetHomeSlotConfig(homeCellOfSet[slot]);
 }
 
 static void SetHomeToolButtonNormalGeometry(size_t slot)
@@ -1469,7 +2017,7 @@ static void SetHomeToolButtonNormalGeometry(size_t slot)
 	if (slot < MaxSlots && toolButtons[slot] != nullptr)
 	{
 		const PixelNumber cardWidth = HomeCardWidth();
-		// Use three strictly separated vertical zones inside each 84px card:
+		// Use three strictly separated vertical zones inside each 86px card:
 		// icon/title y+3..22, live temperature y+25..56, setpoints y+59..83.
 		// No zone shares a pixel with another, so text/background repainting can
 		// never clip the rounded A/S boxes.
@@ -1477,6 +2025,8 @@ static void SetHomeToolButtonNormalGeometry(size_t slot)
 		toolButtons[slot]->SetPositionAndWidth(HomeCardX(slot) + 8, cardWidth - 16);
 		toolButtons[slot]->SetHeight(20);
 		toolButtons[slot]->SetShowIcon(true);
+		toolButtons[slot]->SetIconChip(true);
+		if (homeMacroActions[slot] != nullptr) { mgr.Show(homeMacroActions[slot], false); }
 	}
 }
 
@@ -1488,16 +2038,25 @@ static void ApplyHomeAuxSlot(size_t slot)
 	}
 
 	const PixelNumber cardWidth = HomeCardWidth();
-	const uint8_t config = nvData.GetHomeSlotConfig(slot);
+	const uint8_t config = HomeSetConfig(slot);
 	const uint8_t kind = config & 0xF0;
 	const uint8_t index = config & 0x0F;
+#if HAS_MESH_VIEW
+	if (meshPreviewSlot == slot)
+	{
+		mgr.Show(meshPreview, false);
+		meshPreviewSlot = MaxSlots;
+	}
+#endif
 
 	mgr.Show(currentTemps[slot], false);
 	mgr.Show(activeTemps[slot], false);
 	mgr.Show(standbyTemps[slot], false);
 	mgr.Show(extrusionFactors[slot], false);
 	if (homeMacroActions[slot] != nullptr) { mgr.Show(homeMacroActions[slot], false); }
+	if (homeCardPanels[slot] != nullptr) { homeCardPanels[slot]->SetBorderColour(colours->buttonTextBackColour); }
 
+	toolButtons[slot]->SetIconChip(false);
 	toolButtons[slot]->SetPosition(HomeCardX(slot) + 8, HomeCardY(slot) + 5);
 	toolButtons[slot]->SetPositionAndWidth(HomeCardX(slot) + 8, cardWidth - 16);
 	toolButtons[slot]->SetHeight(32);
@@ -1534,10 +2093,56 @@ static void ApplyHomeAuxSlot(size_t slot)
 		mgr.Show(homeAuxValues[slot], false);
 		if (homeMacroActions[slot] != nullptr)
 		{
+			homeMacroActions[slot]->SetIcon(VectorIcon::Macro);
 			homeMacroActions[slot]->SetEvent(evMacroControlPage, homeMacroFiles[index].c_str());
 			mgr.Show(homeMacroActions[slot], true);
 		}
 	}
+#if HAS_QUICK_PAGE
+	else if (kind == 0x50 && macroRefs.IsValid(index))
+	{
+		toolButtons[slot]->SetShowIcon(false);
+		toolButtons[slot]->SetPrintText(true);
+		toolButtons[slot]->SetText(macroRefs.DisplayName(index));
+		homeAuxValues[slot]->SetEvent(evNull, 0);
+		mgr.Show(homeAuxValues[slot], false);
+		if (homeMacroActions[slot] != nullptr)
+		{
+			homeMacroActions[slot]->SetIcon(VectorIcon::Macro);
+			homeMacroActions[slot]->SetEvent(evRunMacroRef, (int)index);
+			mgr.Show(homeMacroActions[slot], true);
+		}
+	}
+	else if (kind == 0x60 && index < ARRAY_SIZE(quickActions))
+	{
+		toolButtons[slot]->SetShowIcon(false);
+		toolButtons[slot]->SetPrintText(true);
+		toolButtons[slot]->SetText(quickActions[index].label);
+		homeAuxValues[slot]->SetEvent(evNull, 0);
+		mgr.Show(homeAuxValues[slot], false);
+#if HAS_MESH_VIEW
+		if (quickActions[index].command == nullptr && meshPreview != nullptr && meshPreviewSlot >= MaxSlots)
+		{
+			// Mesh map: a small live map instead of a RUN button
+			meshPreviewSlot = slot;
+			meshPreview->SetPosition(HomeCardX(slot) + 8, HomeCardY(slot) + 38);
+			mgr.Show(meshPreview, true);
+			if (!meshRequestedOnce)
+			{
+				meshRequestedOnce = true;
+				RequestBedMesh();
+			}
+		}
+		else
+#endif
+		if (homeMacroActions[slot] != nullptr)
+		{
+			homeMacroActions[slot]->SetIcon(quickActions[index].icon);
+			homeMacroActions[slot]->SetEvent(evQuickAction, (int)index);
+			mgr.Show(homeMacroActions[slot], true);
+		}
+	}
+#endif
 	else
 	{
 		toolButtons[slot]->SetPosition(HomeCardX(slot) + 8, HomeCardY(slot) + 18);
@@ -1554,7 +2159,7 @@ static void ApplyHomeAuxSlot(size_t slot)
 static void CreateHomeSlotPopup(const ColourScheme& colours)
 {
 	homeSlotPopup = new StandardPopupWindow(420, 780, colours.popupBackColour, colours.popupBorderColour,
-			colours.popupTextColour, colours.buttonImageBackColour, "HOME SLOT", 8);
+			colours.popupTextColour, colours.buttonImageBackColour, "ASSIGN SLOT", 8);
 	DisplayField::SetDefaultColours(colours.popupButtonTextColour, colours.popupButtonBackColour,
 			colours.popupBorderColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
 	homeSlotPicker = new HomeSlotPickerField(54, 18, 744, 322, evAssignHomeSlot);
@@ -1562,8 +2167,352 @@ static void CreateHomeSlotPopup(const ColourScheme& colours)
 	for (size_t i = 0; i < MaxPrintGpOutControls; ++i) { homeSlotPicker->SetOutputLabel(i, GetGpOutDisplayName(i)); }
 	for (size_t i = 0; i < 8; ++i) { homeSlotPicker->SetMacroLabel(i, GetHomeMacroDisplayName(i)); }
 	homeSlotPicker->SetAvailability(availableFanMask, availableGpOutMask, availableHomeMacroMask);
+#if HAS_QUICK_PAGE
+	homeSlotPicker->EnableBrowse(true);
+#endif
 	homeSlotPopup->AddField(homeSlotPicker);
 }
+
+// Work out which card each field set goes to. Heaters pinned with 0x4n go to their card; the other
+// heaters take the first free cards with nothing assigned, then any free card. Fan, output and macro
+// sets fill the cards that are left, in order.
+static void ComputeHomeCells(uint8_t cells[MaxSlots])
+{
+	bool cellUsed[MaxSlots] = { false };
+	bool setPlaced[MaxSlots] = { false };
+	for (size_t cell = 0; cell < MaxSlots; ++cell)
+	{
+		const uint8_t config = nvData.GetHomeSlotConfig(cell);
+		const size_t set = config & 0x0F;
+		if ((config & 0xF0) == 0x40 && set < numToolColsUsed && !setPlaced[set])
+		{
+			cells[set] = (uint8_t)cell;
+			setPlaced[set] = cellUsed[cell] = true;
+		}
+	}
+	for (unsigned int pass = 0; pass < 2; ++pass)
+	{
+		for (size_t set = 0; set < numToolColsUsed; ++set)
+		{
+			for (size_t cell = 0; !setPlaced[set] && cell < MaxSlots; ++cell)
+			{
+				const uint8_t config = nvData.GetHomeSlotConfig(cell);
+				if (!cellUsed[cell] && (pass == 1 || config == 0 || (config & 0xF0) == 0x40))
+				{
+					cells[set] = (uint8_t)cell;
+					setPlaced[set] = cellUsed[cell] = true;
+				}
+			}
+		}
+	}
+	size_t cell = 0;
+	for (size_t set = numToolColsUsed; set < MaxSlots; ++set)
+	{
+		while (cellUsed[cell]) { ++cell; }
+		cells[set] = (uint8_t)cell;
+		cellUsed[cell] = true;
+	}
+}
+
+static void PlaceHomeCardFields(size_t slot)
+{
+	const PixelNumber x = HomeCardX(slot);
+	const PixelNumber y = HomeCardY(slot);
+	const PixelNumber targetWidth = (HomeCardWidth() - 16 - 6) / 2;
+	homeCardPanels[slot]->SetPosition(x, y);
+	currentTemps[slot]->SetPosition(x + 8, y + 25);
+	activeTemps[slot]->SetPosition(x + 8, y + 59);
+	standbyTemps[slot]->SetPosition(x + 8 + targetWidth + 6, y + 59);
+	homeAuxValues[slot]->SetPosition(x + 8, y + 47);
+	homeMacroActions[slot]->SetPosition(x + 8, y + 45);
+}
+
+static void RelayoutHomeCards()
+{
+	uint8_t cells[MaxSlots];
+	ComputeHomeCells(cells);
+#if HAS_MESH_VIEW
+	if (meshPreviewSlot < MaxSlots)
+	{
+		mgr.Show(meshPreview, false);
+		meshPreviewSlot = MaxSlots;
+	}
+#endif
+	bool moved[MaxSlots];
+	for (size_t slot = 0; slot < MaxSlots; ++slot)
+	{
+		moved[slot] = cells[slot] != homeCellOfSet[slot];
+		if (moved[slot]) { mgr.Show(homeCardPanels[slot], false); }		// erase the old card first
+	}
+	for (size_t slot = 0; slot < MaxSlots; ++slot)
+	{
+		if (moved[slot])
+		{
+			homeCellOfSet[slot] = cells[slot];
+			PlaceHomeCardFields(slot);
+		}
+	}
+	for (size_t slot = 0; slot < MaxSlots; ++slot)
+	{
+		if (moved[slot]) { mgr.Show(homeCardPanels[slot], true); }
+	}
+	for (size_t slot = 0; slot < MaxSlots; ++slot)
+	{
+		if (slot < numToolColsUsed)
+		{
+			SetHomeToolButtonNormalGeometry(slot);
+		}
+		else
+		{
+			ApplyHomeAuxSlot(slot);
+		}
+	}
+}
+
+#if HAS_QUICK_PAGE
+static bool MacroRefInUse(size_t n)
+{
+	const uint8_t config = (uint8_t)(0x50 | n);
+	for (size_t cell = 0; cell < MaxSlots; ++cell)
+	{
+		if (nvData.GetHomeSlotConfig(cell) == config) { return true; }
+	}
+	for (size_t tile = 0; tile < NumQuickTiles; ++tile)
+	{
+		if (nvData.GetQuickSlotConfig(tile) == config) { return true; }
+	}
+	return false;
+}
+
+// Return the slot config for a macro file given relative to the macros folder, or 0 if the path is
+// too long or all macro file entries are in use
+static uint8_t MacroRefConfig(const char *relPath)
+{
+	size_t len = strlen(relPath);
+	const bool withG = len > 2 && relPath[len - 2] == '.' && (relPath[len - 1] == 'g' || relPath[len - 1] == 'G');
+	if (withG) { len -= 2; }
+	if (len == 0 || len >= MacroRefs::Length)
+	{
+		return 0;
+	}
+	char name[MacroRefs::Length];
+	memcpy(name, relPath, len);
+	name[len] = 0;
+	int n = macroRefs.Find(name, withG);
+	for (size_t i = 0; n < 0 && i < MacroRefs::Count; ++i)
+	{
+		if (!macroRefs.IsValid(i) || !MacroRefInUse(i)) { n = (int)i; }
+	}
+	return (n >= 0 && macroRefs.Set((size_t)n, name, withG)) ? (uint8_t)(0x50 | n) : 0;
+}
+
+static void ApplyQuickTile(size_t tile)
+{
+	QuickTileButton * const t = quickTiles[tile];
+	if (t == nullptr)
+	{
+		return;
+	}
+	const uint8_t config = nvData.GetQuickSlotConfig(tile);
+	const uint8_t kind = config & 0xF0;
+	const uint8_t index = config & 0x0F;
+	if (kind == 0x10 && index < MaxPrintFanControls && (availableFanMask & (uint8_t)(1u << index)) != 0)
+	{
+		t->SetContent(QuickTileButton::Percent, VectorIcon::Fan, GetFanDisplayName(index));
+		if (t != fieldBeingAdjusted.GetButton()) { t->SetValue(lastFanPercent[index]); }
+		t->SetEvent(evAdjustFan, (int)index);
+	}
+	else if (kind == 0x20 && index < MaxPrintGpOutControls && (availableGpOutMask & (uint8_t)(1u << index)) != 0)
+	{
+		t->SetContent(QuickTileButton::Percent, VectorIcon::Output, GetGpOutDisplayName(index));
+		if (t != fieldBeingAdjusted.GetButton()) { t->SetValue(lastGpOutPercent[index]); }
+		t->SetEvent(evAdjustGpOut, (int)index);
+	}
+	else if (kind == 0x50 && macroRefs.IsValid(index))
+	{
+		t->SetContent(QuickTileButton::Action, VectorIcon::Macro, macroRefs.DisplayName(index));
+		t->SetEvent(evRunMacroRef, (int)index);
+	}
+	else if (kind == 0x60 && index < ARRAY_SIZE(quickActions))
+	{
+		t->SetContent(QuickTileButton::Action, quickActions[index].icon, quickActions[index].label);
+		t->SetEvent(evQuickAction, (int)index);
+	}
+	else
+	{
+		t->SetContent(QuickTileButton::Empty, VectorIcon::Plus, nullptr);
+		t->SetEvent(evConfigureQuickSlot, (int)tile);
+	}
+}
+
+static void ApplyQuickTiles()
+{
+	for (size_t tile = 0; tile < NumQuickTiles; ++tile)
+	{
+		ApplyQuickTile(tile);
+	}
+}
+
+// Update the tiles showing one fan/output (config 0x1n / 0x2n); redraw them when its name changed
+static void UpdateQuickTilesFor(uint8_t config, bool nameChanged)
+{
+	for (size_t tile = 0; tile < NumQuickTiles; ++tile)
+	{
+		if (nvData.GetQuickSlotConfig(tile) == config && quickTiles[tile] != nullptr)
+		{
+			ApplyQuickTile(tile);
+			if (nameChanged) { quickTiles[tile]->SetChanged(); }
+		}
+	}
+}
+
+static size_t QuickTileIndex(const ButtonBase *b)
+{
+	for (size_t tile = 0; tile < NumQuickTiles; ++tile)
+	{
+		if (quickTiles[tile] == b) { return tile; }
+	}
+	return NumQuickTiles;
+}
+
+static void OpenQuickTilePicker(size_t tile)
+{
+	if (tile < NumQuickTiles && homeSlotPopup != nullptr && homeSlotPicker != nullptr)
+	{
+		quickTileBeingConfigured = tile;
+		homeSlotBeingConfigured = MaxSlots;
+		FileManager::RefreshMacrosList();
+		homeSlotPicker->SetAvailability(availableFanMask, availableGpOutMask, availableHomeMacroMask);
+		homeSlotPicker->SetActions(quickActionLabels, ARRAY_SIZE(quickActionLabels));
+		homeSlotPicker->SetExtra(0, nullptr);
+		homeSlotPicker->SetSelected(nvData.GetQuickSlotConfig(tile));
+		mgr.SetPopup(homeSlotPopup, AutoPlace, AutoPlace);
+	}
+}
+
+static void CreateQuickTabFields(const ColourScheme& colours)
+{
+	mgr.SetRoot(headerRoot);
+	const PixelNumber left = mainContentLeft + 16;
+	const PixelNumber tileWidth = HomeCardWidth();
+	const PixelNumber gap = 8;
+	const PixelNumber gridTop = 64;				// same top as the Home cards; the left menu already names the page
+	const PixelNumber tileHeight = (471 - gridTop - 3 * gap) / 4;
+
+	// Flat tiles like the Home cards (outline = fill)
+	DisplayField::SetDefaultColours(colours.buttonTextColour, colours.buttonTextBackColour,
+			colours.buttonTextBackColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
+	for (size_t tile = 0; tile < NumQuickTiles; ++tile)
+	{
+		const PixelNumber x = left + (PixelNumber)(tile % 4) * (tileWidth + gap);
+		const PixelNumber y = gridTop + (PixelNumber)(tile / 4) * (tileHeight + gap);
+		quickTiles[tile] = new QuickTileButton(y, x, tileWidth, tileHeight, DEFAULT_FONT, UI_LARGE_FONT);
+		mgr.AddField(quickTiles[tile]);
+	}
+	ApplyQuickTiles();
+	quickRoot = mgr.GetRoot();
+}
+#endif
+
+#if HAS_FILAMENT_PAGE
+static const char *SelectedToolFilament()
+{
+	if (selectedFilamentRow >= numFilamentRows) { return ""; }
+	const size_t extruder = filamentRowExtruder[selectedFilamentRow];
+	return (extruder < MaxFilamentExtruders) ? extruderFilaments[extruder].c_str() : "";
+}
+
+static void UpdateFilamentPage()
+{
+	if (filamentHintField == nullptr) { return; }
+
+	// RRF's filament mechanism only works for tools with exactly one extruder drive
+	numFilamentRows = 0;
+	OM::IterateToolsWhile([](OM::Tool*& tool, size_t)
+	{
+		if (tool->extruders.CountSetBits() == 1)
+		{
+			filamentRowTool[numFilamentRows] = (int)tool->index;
+			filamentRowExtruder[numFilamentRows] = (uint8_t)tool->extruders.LowestSetBit();
+			++numFilamentRows;
+		}
+		return numFilamentRows < MaxFilamentTools;
+	});
+	if (selectedFilamentRow >= numFilamentRows) { selectedFilamentRow = 0; }
+
+	int loadedIndex = -1;
+	const char * const loaded = SelectedToolFilament();
+	for (size_t i = 0; i < numFilamentRows; ++i)
+	{
+		const size_t extruder = filamentRowExtruder[i];
+		filamentPage->SetRow(i, filamentRowTool[i], (extruder < MaxFilamentExtruders) ? extruderFilaments[extruder].c_str() : "");
+	}
+	for (size_t i = 0; i < numFilamentNames; ++i)
+	{
+		filamentPage->SetName(i, filamentNames[i].c_str());
+		if (filamentNames[i].Equals(loaded)) { loadedIndex = (int)i; }
+	}
+	filamentPage->SetCounts(numFilamentRows, selectedFilamentRow, (numFilamentRows != 0) ? numFilamentNames : 0, loadedIndex);
+	mgr.Show(filamentUnloadButton, numFilamentRows != 0 && loaded[0] != 0);
+
+	if (numFilamentRows == 0)
+	{
+		filamentHintText.copy("No tool with one extruder");
+	}
+	else if (!filamentListReceived)
+	{
+		filamentHintText.copy("Reading /filaments..");
+	}
+	else if (filamentListError != 0)
+	{
+		filamentHintText.copy("No /filaments folder on SD card");
+	}
+	else if (numFilamentNames == 0)
+	{
+		filamentHintText.copy("No filaments: add them in DWC");
+	}
+	else if (totalFilamentNames > numFilamentNames)
+	{
+		filamentHintText.printf("Showing %u of %u filaments", (unsigned int)numFilamentNames, (unsigned int)totalFilamentNames);
+	}
+	else
+	{
+		filamentHintText.printf("Tap a filament to load it into T%d", filamentRowTool[selectedFilamentRow]);
+	}
+	filamentHintField->SetValue(filamentHintText.c_str(), true);
+}
+
+// Filament changes heat and move the extruder: allowed when idle or paused, not mid-print
+static bool FilamentChangeAllowed()
+{
+	return !PrintInProgress() || GetStatus() == OM::PrinterStatus::paused;
+}
+
+static void CreateFilamentsTabFields(const ColourScheme& colours)
+{
+	mgr.SetRoot(headerRoot);
+	const PixelNumber left = mainContentLeft + 16;
+	const PixelNumber toolWidth = 2 * HomeCardWidth() + 8;
+	const PixelNumber rightLeft = left + toolWidth + 16;
+	const PixelNumber rightWidth = mainContentWidth - 32 - toolWidth - 16;
+
+	// No page title: the left menu already names the page. The hint sits left of Unload.
+	DisplayField::SetDefaultColours(colours.labelTextColour, colours.defaultBackColour);
+	filamentHintField = new StaticTextField(418 + (54 - rowTextHeight) / 2, left + 4, toolWidth - 4, TextAlignment::Left, "");
+	mgr.AddField(filamentHintField);
+
+	DisplayField::SetDefaultColours(colours.buttonTextColour, colours.buttonTextBackColour,
+			colours.buttonTextBackColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
+	filamentPage = new FilamentPageField(64, left, mainContentWidth - 32, 342, toolWidth, evSelectFilamentTool,
+			colours.defaultBackColour, colours.accentColour);
+	mgr.AddField(filamentPage);
+	filamentUnloadButton = new VectorIconButton(418, rightLeft, rightWidth, 54, VectorIcon::Retract, evUnloadFilament, "Unload", DEFAULT_FONT, 0);
+	filamentUnloadButton->SetIconLeft(true);
+	filamentUnloadButton->Show(false);
+	mgr.AddField(filamentUnloadButton);
+	filamentsRoot = mgr.GetRoot();
+}
+#endif
 #endif
 
 // Create the grid of heater icons and temperatures
@@ -1573,14 +2522,23 @@ static void CreateTemperatureGrid(const ColourScheme& colours)
 	// Heater/tool slots include the bed and available tools. The complete
 	// 4x2 grid uses every available card position.
 	const PixelNumber cardTop = 64;
-	const PixelNumber cardHeight = 84;
-	const PixelNumber rowGap = 8;
+	const PixelNumber cardHeight = HomeCardHeight;
+	const PixelNumber rowGap = HomeCardRowGap;
 	const PixelNumber cardWidth = HomeCardWidth();
 
 	DisplayField::SetDefaultColours(colours.labelTextColour, colours.defaultBackColour);
 	debugField = new StaticTextField(0, 0, 1, TextAlignment::Left, "debug");
 	debugField->Show(false);
 	mgr.AddField(debugField);
+
+#if HAS_MESH_VIEW
+	DisplayField::SetDefaultColours(colours.buttonTextColour, colours.buttonTextBackColour,
+			colours.labelTextColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
+	meshPreview = new MeshViewField(cardTop + 38, mainContentLeft + 24, cardWidth - 16, 44, evMeshView, true,
+			colours.defaultBackColour, colours.buttonTextBackColour, colours.accentColour);
+	meshPreview->Show(false);
+	mgr.AddField(meshPreview);
+#endif
 
 	for (unsigned int i = 0; i < MaxSlots; ++i)
 	{
@@ -1592,6 +2550,7 @@ static void CreateTemperatureGrid(const ColourScheme& colours)
 				colours.buttonTextBackColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
 		VectorIconButton * const b = new VectorIconButton(y + 3, column + 8, cardWidth - 16, 20,
 				i == 0 ? VectorIcon::Bed : VectorIcon::Nozzle, evSelectHead, nullptr, DEFAULT_FONT, (int)i);
+		b->SetIconColours(colours.heaterOffColour, colours.popupButtonBackColour);
 		b->Show(false);
 		toolButtons[i] = b;
 		mgr.AddField(b);
@@ -1612,17 +2571,20 @@ static void CreateTemperatureGrid(const ColourScheme& colours)
 		homeMacroActions[i] = macroAction;
 		mgr.AddField(macroAction);
 
+		// Flat A/S chips: border drawn in the chip colour so no outline shows
 		DisplayField::SetDefaultColours(colours.buttonTextColour, colours.popupButtonBackColour,
-				colours.buttonBorderColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
-		const PixelNumber targetWidth = (cardWidth - 26) / 2;
-		IntegerButton *ib = new IntegerButton(y + 59, column + 8, targetWidth, "A ", "°");
+				colours.popupButtonBackColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
+		// Two 71 px chips with a 6 px gap fill the 148 px card interior. Thin space after A/S
+		// keeps "A 300°" at 59 px inside the 65 px text area.
+		const PixelNumber targetWidth = (cardWidth - 16 - 6) / 2;
+		IntegerButton *ib = new IntegerButton(y + 59, column + 8, targetWidth, "A" THIN_SPACE, "°");
 		ib->SetEvent(evAdjustToolActiveTemp, i);
 		ib->SetValue(0);
 		ib->Show(false);
 		activeTemps[i] = ib;
 		mgr.AddField(ib);
 
-		ib = new IntegerButton(y + 59, column + 14 + targetWidth, targetWidth, "S ", "°");
+		ib = new IntegerButton(y + 59, column + 8 + targetWidth + 6, targetWidth, "S" THIN_SPACE, "°");
 		ib->SetEvent(evAdjustToolStandbyTemp, i);
 		ib->SetValue(0);
 		ib->Show(false);
@@ -1642,8 +2604,10 @@ static void CreateTemperatureGrid(const ColourScheme& colours)
 		mgr.AddField(f);
 		DisplayField::SetDefaultFont(DEFAULT_FONT);
 
-		mgr.AddField(new ModernPanelField(y, column, cardWidth, cardHeight,
-				colours.buttonTextBackColour, colours.buttonBorderColour, 12));
+		// Flat card (outline = fill); UpdateToolStatus turns the outline green for the active tool
+		homeCardPanels[i] = new ModernPanelField(y, column, cardWidth, cardHeight,
+				colours.buttonTextBackColour, colours.buttonTextBackColour, 12);
+		mgr.AddField(homeCardPanels[i]);
 	}
 #else
 	// 480x272 layout.
@@ -1722,11 +2686,11 @@ static void CreateControlTabFields(const ColourScheme& colours)
 
 	const PixelNumber machineLeft = pageLeft + homeAreaWidth + 8;
 	DisplayField::SetDefaultColours(colours.labelTextColour, colours.buttonTextBackColour);
-	homeMachineTitleField = new StaticTextField(machineTop + 5, machineLeft + 12, 112, TextAlignment::Left, "MACHINE");
+	homeMachineTitleField = new StaticTextField(machineTop + 5, machineLeft + 12, 88, TextAlignment::Left, "MACHINE");
 	mgr.AddField(homeMachineTitleField);
 	homeNotHomedText.copy("NOT HOMED: X Y Z");
 	DisplayField::SetDefaultColours(colours.errorTextColour, colours.notHomedButtonBackColour);
-	homeNotHomedField = new StaticTextField(machineTop + 5, machineLeft + 132, machineWidth - 144, TextAlignment::Right, homeNotHomedText.c_str());
+	homeNotHomedField = new StaticTextField(machineTop + 5, machineLeft + 104, machineWidth - 114, TextAlignment::Right, homeNotHomedText.c_str());
 	mgr.AddField(homeNotHomedField);
 
 	DisplayField::SetDefaultColours(colours.infoTextColour, colours.buttonTextBackColour);
@@ -1735,7 +2699,7 @@ static void CreateControlTabFields(const ColourScheme& colours)
 	for (size_t i = 0; i < MaxDisplayableAxes; ++i)
 	{
 		FloatField * const f = new FloatField(machineTop + 34, axisLeft + (PixelNumber)i * axisStep,
-				axisStep - 4, TextAlignment::Left, 1, axisNames[i], " mm");
+				axisStep - 4, TextAlignment::Left, 1, axisPosLabels[i], nullptr);
 		controlTabAxisPos[i] = f;
 		mgr.AddField(f);
 		f->Show(i < 3);
@@ -1748,7 +2712,7 @@ static void CreateControlTabFields(const ColourScheme& colours)
 	dashboardStatusField = nullptr;
 	dashboardProgressBar = nullptr;
 	mgr.AddField(new ModernPanelField(machineTop, machineLeft, machineWidth, machineHeight,
-			colours.buttonTextBackColour, colours.buttonBorderColour, 12));
+			colours.buttonTextBackColour, colours.buttonTextBackColour, 12));
 
 	bedCompButton = new VectorIconButton(0, 0, 1, 1, VectorIcon::BedMesh, evSendCommand, nullptr, DEFAULT_FONT, "G32");
 	bedCompButton->Show(false);
@@ -1757,20 +2721,25 @@ static void CreateControlTabFields(const ColourScheme& colours)
 	const PixelNumber actionTop = 414;
 	const PixelNumber actionHeight = 58;
 	const PixelNumber actionGap = 8;
-	const PixelNumber actionWidth = (innerWidth - 3 * actionGap) / 4;
+	// Extrude and retract are on the Move screen
+	const PixelNumber actionWidth = (innerWidth - 2 * actionGap) / 3;
 	DisplayField::SetDefaultColours(colours.buttonTextColour, colours.buttonTextBackColour,
 			colours.buttonBorderColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
-	filesButton = new VectorIconButton(actionTop, pageLeft, actionWidth, actionHeight,
+	VectorIconButton * const filesShortcut = new VectorIconButton(actionTop, pageLeft, actionWidth, actionHeight,
 			VectorIcon::Files, evListFiles, "Files", DEFAULT_FONT, 0);
-	moveButton = new VectorIconButton(actionTop, pageLeft + (actionWidth + actionGap), actionWidth, actionHeight,
+	VectorIconButton * const moveShortcut = new VectorIconButton(actionTop, pageLeft + (actionWidth + actionGap), actionWidth, actionHeight,
 			VectorIcon::Move, evMovePopup, "Move", DEFAULT_FONT, 0);
-	extrudeButton = new VectorIconButton(actionTop, pageLeft + 2 * (actionWidth + actionGap), actionWidth, actionHeight,
-			VectorIcon::Extrude, evExtrudePopup, "Extrude", DEFAULT_FONT, 0);
-	macroButton = new VectorIconButton(actionTop, pageLeft + 3 * (actionWidth + actionGap), actionWidth, actionHeight,
+	VectorIconButton * const macroShortcut = new VectorIconButton(actionTop, pageLeft + 2 * (actionWidth + actionGap), actionWidth, actionHeight,
 			VectorIcon::Macro, evListMacros, "Macros", DEFAULT_FONT, 0);
+	filesShortcut->SetIconLeft(true);
+	moveShortcut->SetIconLeft(true);
+	macroShortcut->SetIconLeft(true);
+	filesButton = filesShortcut;
+	moveButton = moveShortcut;
+	macroButton = macroShortcut;
+	extrudeButton = nullptr;
 	mgr.AddField(filesButton);
 	mgr.AddField(moveButton);
-	mgr.AddField(extrudeButton);
 	mgr.AddField(macroButton);
 #else
 	DisplayField::SetDefaultColours(colours.infoTextColour, colours.infoBackColour);
@@ -1804,6 +2773,7 @@ static void CreateControlTabFields(const ColourScheme& colours)
 	macroButton = AddTextButton(row8p7, 3, 4, strings->macro, evListMacros, nullptr);
 #endif
 
+#if DISPLAY_X != 800
 	// Keep the existing macro model for compatibility, but these auxiliary quick
 	// macro buttons remain hidden until the RRF macro list explicitly enables them.
 	for (size_t i = 0; i < NumControlPageMacroButtons; ++i)
@@ -1812,6 +2782,7 @@ static void CreateControlTabFields(const ColourScheme& colours)
 		b->Show(false);
 		mgr.AddField(b);
 	}
+#endif
 	controlRoot = mgr.GetRoot();
 }
 
@@ -1873,18 +2844,21 @@ static void CreatePrintingTabFields(const ColourScheme& colours)
 	for (size_t i = 0; i < MaxDisplayableAxes; ++i)
 	{
 		const PixelNumber x = pageLeft + 12 + (PixelNumber)i * 106;
-		FloatField * const f = new FloatField(jobTop + 31, x, 100, TextAlignment::Left, 1, axisNames[i], " mm");
+		FloatField * const f = new FloatField(jobTop + 31, x, 100, TextAlignment::Left, 1, axisPosLabels[i], nullptr);
 		printTabAxisPos[i] = f;
 		mgr.AddField(f);
 		f->Show(i < 3);
 	}
 	printElapsedText.copy("0:00:00");
-	printElapsedField = new TextField(jobTop + 5, jobRightX, 150, TextAlignment::Left, "Time ", printElapsedText.c_str());
+	// Row 1: elapsed time (left) and progress (right). Row 2: ETA across the whole column,
+	// because "ETA filamento 123h 59m" needs up to 240 px.
+	const PixelNumber jobHalfWidth = jobRightWidth / 2;
+	printElapsedField = new TextField(jobTop + 5, jobRightX, jobHalfWidth, TextAlignment::Left, "Time ", printElapsedText.c_str());
 	mgr.AddField(printElapsedField);
-	timeLeftField = new TextField(jobTop + 5, jobRightX + 154, jobRightWidth - 154, TextAlignment::Left, "ETA ", "");
+	timeLeftField = new TextField(jobTop + 31, jobRightX, jobRightWidth, TextAlignment::Left, "ETA ", "");
 	mgr.AddField(timeLeftField);
 	mgr.Show(timeLeftField, false);
-	printPercentField = new IntegerField(jobTop + 31, jobRightX, 150, TextAlignment::Left, "Progress ", "%");
+	printPercentField = new IntegerField(jobTop + 5, jobRightX + jobHalfWidth, jobRightWidth - jobHalfWidth, TextAlignment::Right, "Progress ", "%");
 	mgr.AddField(printPercentField);
 	printPercentField->SetValue(0);
 	DisplayField::SetDefaultColours(colours.progressBarColour, colours.progressBarBackColour);
@@ -1923,6 +2897,10 @@ static void CreatePrintingTabFields(const ColourScheme& colours)
 			VectorIcon::Print, evReprint, "Reprint", DEFAULT_FONT, 0);
 	reprintButton->Show(false);
 	mgr.AddField(reprintButton);
+	objectsButton = new VectorIconButton(actionTop, pageLeft + 4 * (actionWidth + gap), actionWidth, actionHeight,
+			VectorIcon::Objects, evObjectsPopup, "Objects", DEFAULT_FONT, 0);
+	objectsButton->Show(false);
+	mgr.AddField(objectsButton);
 	spd = new IntegerButton(actionTop, pageLeft + 4 * (actionWidth + gap), actionWidth, "Speed ", "%");
 	spd->SetValue(100);
 	spd->SetEvent(evAdjustSpeed, "M220 S");
@@ -1931,7 +2909,6 @@ static void CreatePrintingTabFields(const ColourScheme& colours)
 	const PixelNumber ioWidth = (innerWidth - 3 * 8) / 4;
 	const PixelNumber ioNameHeight = 0;
 	const PixelNumber tuneLabelY = 243;
-	const PixelNumber tuneRow = 259;
 	const PixelNumber fanLabelY = 321;
 	const PixelNumber fanRow0 = 338;
 	const PixelNumber fanRow1 = 366;
@@ -1943,24 +2920,15 @@ static void CreatePrintingTabFields(const ColourScheme& colours)
 	mgr.AddField(new StaticTextField(fanLabelY, pageLeft, 120, TextAlignment::Left, "FANS"));
 	mgr.AddField(new StaticTextField(outLabelY, pageLeft, 160, TextAlignment::Left, "OUTPUTS"));
 
-	// Speed and extrusion-factor controls use a compact 7-column grid.
-	const PixelNumber tuneGap = 5;
-	const PixelNumber tuneWidth = (innerWidth - 6 * tuneGap) / 7;
-	spd->SetPositionAndWidth(pageLeft, tuneWidth);
-	spd->SetPosition(pageLeft, tuneRow);
-	spd->SetHeight(28);
-	spd->SetLabel("SPD ");
+	// Speed and extrusion-factor controls: SPD in cell 0, extruders packed after it
+	// (cells are reassigned in AllToolsSeen so a bed in slot 0 leaves no gap).
+	PlaceTuningButton(spd, 0);
+	spd->SetLabel("SPD" THIN_SPACE);
 	for (size_t i = 0; i < MaxSlots; ++i)
 	{
 		if (extrusionFactors[i] != nullptr)
 		{
-			const size_t n = i + 1;
-			const size_t col = n % 7u;
-			const size_t row = n / 7u;
-			const PixelNumber ex = pageLeft + (PixelNumber)col * (tuneWidth + tuneGap);
-			extrusionFactors[i]->SetPositionAndWidth(ex, tuneWidth);
-			extrusionFactors[i]->SetPosition(ex, tuneRow + (PixelNumber)row * 30);
-			extrusionFactors[i]->SetHeight(28);
+			PlaceTuningButton(extrusionFactors[i], i + 1);
 		}
 	}
 
@@ -2100,16 +3068,16 @@ static void CreateSetupTabFields(uint32_t language, const ColourScheme& colours)
 	const PixelNumber dy = 39;
 
 	DisplayField::SetDefaultColours(colours.titleBarTextColour, colours.titleBarBackColour);
-	mgr.AddField(new StaticTextField(17, mainContentLeft + 18, mainContentWidth - 36, TextAlignment::Left, "Settings"));
+	mgr.AddField(new StaticTextField(17, mainContentLeft + 18, 200, TextAlignment::Left, "Settings"));
+	// Free RAM readout in the title bar (right). Updated by PanelDue.cpp while this page is shown.
+	freeMem = new IntegerField(17, DisplayX - 14 - 300, 300, TextAlignment::Right, "Free RAM ", " bytes");
+	mgr.AddField(freeMem);
 	mgr.AddField(new ModernPanelField(0, mainContentLeft, mainContentWidth, topBarHeight,
 			colours.titleBarBackColour, colours.buttonBorderColour, 0));
 
 	DisplayField::SetDefaultColours(colours.labelTextColour, colours.defaultBackColour);
 	mgr.AddField(fwVersionField = new TextField(59, left, width, TextAlignment::Left, "FW - ", SETTINGS_VERSION_TEXT));
 	mgr.AddField(ipAddressField = new TextField(59, right, width, TextAlignment::Right, "IP ", ipAddress.c_str()));
-	freeMem = new IntegerField(4, left, 1, TextAlignment::Left, "");
-	freeMem->Show(false);
-	mgr.AddField(freeMem);
 
 	DisplayField::SetDefaultColours(colours.buttonTextColour, colours.buttonTextBackColour,
 			colours.buttonBorderColour, 0, colours.buttonPressedBackColour, 0, colours.pal);
@@ -2212,12 +3180,28 @@ static void CreateCommonFields(const ColourScheme& colours)
 	const PixelNumber navStep = navButtonHeight + navButtonGap;
 	tabControl = new VectorIconButton(navButtonTop + 0 * navStep, navButtonLeft, navButtonWidth, navButtonHeight,
 			VectorIcon::Home, evTabControl, "Home", DEFAULT_FONT, 0);
+#if HAS_QUICK_PAGE
+	// Home, Quick, Print, Filaments, Console, Settings
+	tabQuick = new VectorIconButton(navButtonTop + 1 * navStep, navButtonLeft, navButtonWidth, navButtonHeight,
+			VectorIcon::Quick, evTabQuick, "Quick", DEFAULT_FONT, 0);
+	tabStatus = new VectorIconButton(navButtonTop + 2 * navStep, navButtonLeft, navButtonWidth, navButtonHeight,
+			VectorIcon::Print, evTabStatus, "Print", DEFAULT_FONT, 0);
+	tabFilaments = new VectorIconButton(navButtonTop + 3 * navStep, navButtonLeft, navButtonWidth, navButtonHeight,
+			VectorIcon::Filament, evTabFilaments, "Filament", DEFAULT_FONT, 0);
+	tabMsg = new VectorIconButton(navButtonTop + 4 * navStep, navButtonLeft, navButtonWidth, navButtonHeight,
+			VectorIcon::Console, evTabMsg, "Console", DEFAULT_FONT, 0);
+	tabSetup = new VectorIconButton(navButtonTop + 5 * navStep, navButtonLeft, navButtonWidth, navButtonHeight,
+			VectorIcon::Settings, evTabSetup, "Settings", DEFAULT_FONT, 0);
+	mgr.AddField(tabQuick);
+	mgr.AddField(tabFilaments);
+#else
 	tabStatus = new VectorIconButton(navButtonTop + 1 * navStep, navButtonLeft, navButtonWidth, navButtonHeight,
 			VectorIcon::Print, evTabStatus, "Print", DEFAULT_FONT, 0);
 	tabMsg = new VectorIconButton(navButtonTop + 2 * navStep, navButtonLeft, navButtonWidth, navButtonHeight,
 			VectorIcon::Console, evTabMsg, "Console", DEFAULT_FONT, 0);
 	tabSetup = new VectorIconButton(navButtonTop + 3 * navStep, navButtonLeft, navButtonWidth, navButtonHeight,
 			VectorIcon::Settings, evTabSetup, "Settings", DEFAULT_FONT, 0);
+#endif
 	mgr.AddField(tabControl);
 	mgr.AddField(tabStatus);
 	mgr.AddField(tabMsg);
@@ -2283,6 +3267,12 @@ static void CreateMainPages(uint32_t language, const ColourScheme& colours)
 	CreatePrintingTabFields(colours);
 	CreateMessageTabFields(colours, language);
 	CreateSetupTabFields(language, colours);
+#if HAS_QUICK_PAGE
+	CreateQuickTabFields(colours);
+#endif
+#if HAS_FILAMENT_PAGE
+	CreateFilamentsTabFields(colours);
+#endif
 	CreateScreensaverPopup();
 	CreateFirmwareUpdatePopup();
 }
@@ -2315,6 +3305,46 @@ namespace UI
 			currentButton.Clear();
 		}
 	}
+
+#if HAS_QUICK_PAGE
+	// Touches repeat every 100 ms while the finger is down. Returns true when the touch belongs to a held Quick tile.
+	static bool QuickTileTouched(ButtonPress bp)
+	{
+		if (quickHold.IsValid())
+		{
+			if (quickHoldOpened)
+			{
+				return true;							// picker is open: ignore the finger until it lifts
+			}
+			if (!(bp == quickHold))
+			{
+				mgr.Press(quickHold, false);			// slid off the tile: cancel
+				quickHold.Clear();
+			}
+			else
+			{
+				if (SystemTick::GetTickCount() - quickHoldStart >= QuickLongPressTime)
+				{
+					quickHoldOpened = true;
+					mgr.Press(quickHold, false);
+					TouchBeep();
+					OpenQuickTilePicker(QuickTileIndex(bp.GetButton()));
+				}
+				return true;
+			}
+		}
+		if (QuickTileIndex(bp.GetButton()) >= NumQuickTiles || bp.GetEvent() == evConfigureQuickSlot)
+		{
+			return false;								// empty tiles open the picker straight away
+		}
+		quickHold = bp;
+		quickHoldStart = SystemTick::GetTickCount();
+		quickHoldOpened = false;
+		mgr.Press(bp, true);
+		TouchBeep();
+		return true;
+	}
+#endif
 
 	static void ClearAlertOrResponse();
 
@@ -2352,6 +3382,12 @@ namespace UI
 		CreateHomeSlotPopup(colours);
 #endif
 		CreateMovePopup(colours);
+#if DISPLAY_X == 800
+		CreateObjectsPopup(colours);
+#endif
+#if HAS_MESH_VIEW
+		CreateMeshPopup(colours);
+#endif
 		CreateExtrudePopup(colours);
 		fileListPopup = CreateFileListPopup(filesListButtons, filenameButtons, NumFileRows, NumFileColumns, colours, true);
 		macrosPopup = CreateFileListPopup(macrosListButtons, macroButtons, NumMacroRows, NumMacroColumns, colours, false);
@@ -2389,6 +3425,7 @@ namespace UI
 		mgr.Show(cancelButton,		false);
 		mgr.Show(pauseButton,		false);
 		mgr.Show(printProgressBar,	false);
+		mgr.Show(objectsButton,		false);
 
 		mgr.Show(babystepButton,	true);
 		mgr.Show(reprintButton,		lastJobFileNameAvailable);
@@ -2408,6 +3445,7 @@ namespace UI
 		mgr.Show(pauseButton,		true);
 		mgr.Show(babystepButton,	true);
 		mgr.Show(printProgressBar,	true);
+		mgr.Show(objectsButton,		true);
 	}
 
 	// This is called when a job is paused
@@ -2423,6 +3461,7 @@ namespace UI
 		mgr.Show(cancelButton,		true);
 		mgr.Show(resumeButton,		true);
 		mgr.Show(printProgressBar,	true);
+		mgr.Show(objectsButton,		true);
 	}
 
 	// Show or hide an axis on the move button grid and on the axis display
@@ -2448,7 +3487,7 @@ namespace UI
 #endif
 #if DISPLAY_X == 800
 		mgr.Show(controlTabAxisPos[slot], b && slot < 3);
-		mgr.Show(printTabAxisPos[slot], b);
+		mgr.Show(printTabAxisPos[slot], b && slot < 3);	// slots 3+ would overlap the time/ETA column
 		// The modern motion page reserves compact readouts for X/Y/Z only.
 		mgr.Show(movePopupAxisPos[slot], b && slot < 3);
 		UpdateMoveBedMapGeometry();
@@ -2565,22 +3604,33 @@ namespace UI
 				{
 					printCurrentTemps[slot]->SetColours(foregroundColour, backgroundColour);
 				}
+				// The card title keeps the card colour; only its icon chip shows the state
+				toolButtons[slot]->SetIconColours(
+						  (status == OM::HeaterStatus::active)  ? colours->heaterActiveColour
+						: (status == OM::HeaterStatus::standby) ? colours->heaterStandbyColour
+						: (status == OM::HeaterStatus::fault)   ? colours->heaterFaultColour
+						: (status == OM::HeaterStatus::tuning)  ? colours->heaterTuningColour
+						: colours->heaterOffColour,
+						(status == OM::HeaterStatus::off || status == OM::HeaterStatus::offline) ? colours->popupButtonBackColour : bedOrChamberBgColor);
+				const bool colourTitle = false;
+#else
+				const bool colourTitle = true;
 #endif
 
-				OM::IterateBedsWhile([&heaterIndex, &status, &foregroundColour, &bedOrChamberBgColor, &slot](OM::Bed*& bed, size_t) {
+				OM::IterateBedsWhile([&heaterIndex, &status, &foregroundColour, &bedOrChamberBgColor, &slot, colourTitle](OM::Bed*& bed, size_t) {
 					if (bed->heater == (int)heaterIndex)
 					{
 						bed->heaterStatus = status;
-						toolButtons[slot]->SetColours(foregroundColour, bedOrChamberBgColor);
+						if (colourTitle) toolButtons[slot]->SetColours(foregroundColour, bedOrChamberBgColor);
 						return false;
 					}
 					return true;
 				});
-				OM::IterateChambersWhile([&heaterIndex, &status, &foregroundColour, &bedOrChamberBgColor, &slot](OM::Chamber*& chamber, size_t) {
+				OM::IterateChambersWhile([&heaterIndex, &status, &foregroundColour, &bedOrChamberBgColor, &slot, colourTitle](OM::Chamber*& chamber, size_t) {
 					if (chamber->heater == (int)heaterIndex)
 					{
 						chamber->heaterStatus = status;
-						toolButtons[slot]->SetColours(foregroundColour, bedOrChamberBgColor);
+						if (colourTitle) toolButtons[slot]->SetColours(foregroundColour, bedOrChamberBgColor);
 						return false;
 					}
 					return true;
@@ -2702,13 +3752,13 @@ namespace UI
 		case OM::PrinterStatus::resuming:
 			if (currentTab == tabStatus)
 			{
-				nameField->SetValue(printingFile.c_str());
+				SetNameField(printingFile.c_str());
 			}
 			break;
 
 		case OM::PrinterStatus::idle:
 			printingFile.Clear();
-			nameField->SetValue(machineName.c_str());
+			SetNameField(machineName.c_str());
 			if (IsPrintingStatus(oldStatus))
 			{
 				mgr.ClearAllPopups();
@@ -2727,7 +3777,7 @@ namespace UI
 			break;
 
 		default:
-			nameField->SetValue(machineName.c_str());
+			SetNameField(machineName.c_str());
 			break;
 		}
 	}
@@ -2853,6 +3903,102 @@ namespace UI
 		UpdateTimesLeftText();
 	}
 
+	void BeginBuildObjects()
+	{
+#if DISPLAY_X == 800
+		buildObjectsArraySeen = false;
+		buildCurrentObjectSeen = false;
+#endif
+	}
+
+	void SetBuildObjectName(size_t index, const char *name)
+	{
+#if DISPLAY_X == 800
+		if (index < MaxBuildObjects)
+		{
+			buildObjectNames[index].copy(name);
+		}
+#else
+		UNUSED(index); UNUSED(name);
+#endif
+	}
+
+	void SetBuildObjectCancelled(size_t index, bool cancelled)
+	{
+#if DISPLAY_X == 800
+		if (index < MaxBuildObjects)
+		{
+			buildObjects[index].cancelled = cancelled;
+		}
+#else
+		UNUSED(index); UNUSED(cancelled);
+#endif
+	}
+
+	// axis 0 = X, 1 = Y; end 0 = min, 1 = max
+	void SetBuildObjectBound(size_t index, size_t axis, size_t end, float val)
+	{
+#if DISPLAY_X == 800
+		if (index < MaxBuildObjects && axis < 2 && end < 2)
+		{
+			ObjectBox& b = buildObjects[index];
+			float& f = (axis == 0) ? ((end == 0) ? b.xMin : b.xMax) : ((end == 0) ? b.yMin : b.yMax);
+			f = val;
+			buildObjectBoundsSeen[index] |= (uint8_t)(1u << (2 * axis + end));
+		}
+#else
+		UNUSED(index); UNUSED(axis); UNUSED(end); UNUSED(val);
+#endif
+	}
+
+	void EndBuildObjects(size_t count)
+	{
+#if DISPLAY_X == 800
+		buildObjectsArraySeen = true;
+		numBuildObjects = min<size_t>(count, MaxBuildObjects);
+		for (size_t i = 0; i < MaxBuildObjects; ++i)
+		{
+			ObjectBox& b = buildObjects[i];
+			b.valid = (i < numBuildObjects) && buildObjectBoundsSeen[i] == 0x0F && b.xMax >= b.xMin && b.yMax >= b.yMin;
+			buildObjectBoundsSeen[i] = 0;
+		}
+		UpdateObjectsView();
+#else
+		UNUSED(count);
+#endif
+	}
+
+	void SetCurrentBuildObject(int index)
+	{
+#if DISPLAY_X == 800
+		buildCurrentObjectSeen = true;
+		if (index != currentBuildObject)
+		{
+			currentBuildObject = index;
+			UpdateObjectsView();
+		}
+#else
+		UNUSED(index);
+#endif
+	}
+
+	// A complete job report without job.build means the job has no (more) objects
+	void JobResponseEnd()
+	{
+#if DISPLAY_X == 800
+		if (!buildObjectsArraySeen && numBuildObjects != 0)
+		{
+			numBuildObjects = 0;
+			UpdateObjectsView();
+		}
+		if (!buildCurrentObjectSeen && currentBuildObject != -1)
+		{
+			currentBuildObject = -1;
+			UpdateObjectsView();
+		}
+#endif
+	}
+
 	void UpdateWarmupDuration(uint32_t warmupDuration)
 	{
 		jobWarmUpDuration = warmupDuration;
@@ -2869,12 +4015,11 @@ namespace UI
 		switch (newTab->GetEvent()) {
 		case evTabControl:
 			mgr.SetRoot(controlRoot);
-			nameField->SetValue(machineName.c_str());
+			SetNameField(machineName.c_str());
 			break;
 		case evTabStatus:
 			mgr.SetRoot(printRoot);
-			nameField->SetValue(
-					PrintInProgress() ? printingFile.c_str() : machineName.c_str());
+			SetNameField(PrintInProgress() ? printingFile.c_str() : machineName.c_str());
 			break;
 		case evTabMsg:
 			mgr.SetRoot(messageRoot);
@@ -2883,13 +4028,12 @@ namespace UI
 			keyboardDataHandler = SendGcode;
 			keyboardIsDisplayed = false;
 			keyboardShifted = false;
+			consoleKeyOnlyFields[0]->Press(false, 0);		// release a latched Shift
 			for (size_t i = 0; i < 4; ++i)
 			{
-				if (consoleKeyboardRows[i] != nullptr && consoleCurrentKeyboard != nullptr)
-				{
-					consoleKeyboardRows[i]->ChangeText(consoleCurrentKeyboard[i]);
-				}
+				consoleKeyboardRows[i]->ChangeText(consoleCurrentKeyboard[i]);
 			}
+			ApplyConsoleKeyboardLayout();
 			if (userCommandField != nullptr)
 			{
 				userCommandField->SetLabel(userCommandBuffers[currentUserCommandBuffer].c_str());
@@ -2904,6 +4048,21 @@ namespace UI
 		case evTabSetup:
 			mgr.SetRoot(setupRoot);
 			break;
+#if HAS_QUICK_PAGE
+		case evTabQuick:
+			mgr.SetRoot(quickRoot);
+			SetNameField(machineName.c_str());
+			break;
+#endif
+#if HAS_FILAMENT_PAGE
+		case evTabFilaments:
+			mgr.SetRoot(filamentsRoot);
+			SetNameField(machineName.c_str());
+			RequestFilamentList();
+			RequestExtruderFilaments();
+			UpdateFilamentPage();
+			break;
+#endif
 		default:
 			mgr.SetRoot(commonRoot);
 			break;
@@ -2998,10 +4157,40 @@ namespace UI
 		keyboardIsDisplayed = true;
 	}
 
+	// Popups stack (e.g. main -> M291 alert -> keyboard). mgr.GetPopup() only
+	// returns the first one, so walk the chain to find the one on top.
+	static PopupWindow * null TopPopup()
+	{
+		PopupWindow * null top = mgr.GetPopup();
+		while (top != nullptr && top->GetPopup() != nullptr)
+		{
+			top = top->GetPopup();
+		}
+		return top;
+	}
+
+	// True while the keyboard popup is editing the value of an M291 S5/S6/S7 alert
+	static bool EditingAlertValue()
+	{
+		return keyboardDataHandler == PopupEditData && TopPopup() == keyboardPopup;
+	}
+
+	// Close the alert-value keyboard and route the keyboard back to the console
+	static void CloseAlertKeyboard()
+	{
+		if (TopPopup() == keyboardPopup)
+		{
+			mgr.ClearPopup(true, keyboardPopup);
+		}
+		keyboardIsDisplayed = false;
+		keyboardDataHandler = SendGcode;
+		userCommandBuffers[currentUserCommandBuffer].Clear();
+	}
+
 	static TextField *ActiveKeyboardField()
 	{
 #if DISPLAY_X == 800
-		if (mgr.GetPopup() == keyboardPopup && popupUserCommandField != nullptr)
+		if (TopPopup() == keyboardPopup && popupUserCommandField != nullptr)
 		{
 			return popupUserCommandField;
 		}
@@ -3014,7 +4203,7 @@ namespace UI
 	static CharButtonRow **ActiveKeyboardRows()
 	{
 #if DISPLAY_X == 800
-		if (mgr.GetPopup() != keyboardPopup && consoleKeyboardRows[0] != nullptr)
+		if (TopPopup() != keyboardPopup && consoleKeyboardRows[0] != nullptr)
 		{
 			return consoleKeyboardRows;
 		}
@@ -3025,7 +4214,7 @@ namespace UI
 	static const char* _ecv_array const *ActiveKeyboardLayout()
 	{
 #if DISPLAY_X == 800
-		if (mgr.GetPopup() != keyboardPopup && consoleCurrentKeyboard != nullptr)
+		if (TopPopup() != keyboardPopup && consoleCurrentKeyboard != nullptr)
 		{
 			return consoleCurrentKeyboard;
 		}
@@ -3036,9 +4225,15 @@ namespace UI
 	// This is called when the Cancel button on a popup is pressed
 	void PopupCancelled()
 	{
-		if (mgr.GetPopup() == keyboardPopup)
+		if (TopPopup() == keyboardPopup)
 		{
 			keyboardIsDisplayed = false;
+			if (keyboardDataHandler == PopupEditData)
+			{
+				// Closing the keyboard over an M291 alert returns to the alert, not the console
+				keyboardDataHandler = SendGcode;
+				userCommandBuffers[currentUserCommandBuffer].Clear();
+			}
 		}
 	}
 
@@ -3046,6 +4241,109 @@ namespace UI
 	bool IsSetupTab()
 	{
 		return currentTab == tabSetup;			// don't poll while we are on the Setup page
+	}
+
+	bool IsFilamentsTab()
+	{
+		return tabFilaments != nullptr && currentTab == tabFilaments;
+	}
+
+	void BeginFilamentList()
+	{
+#if HAS_FILAMENT_PAGE
+		numFilamentNames = 0;
+		totalFilamentNames = 0;
+#endif
+	}
+
+	void AddFilament(const char *name)
+	{
+#if HAS_FILAMENT_PAGE
+		// A shortened name would make M701 ask for a folder that does not exist, so skip names that do not fit
+		if (numFilamentNames < MaxFilamentNames && strlen(name) <= filamentNames[0].Capacity())
+		{
+			filamentNames[numFilamentNames++].copy(name);
+		}
+		++totalFilamentNames;
+#else
+		UNUSED(name);
+#endif
+	}
+
+	// Bed mesh read with M36.2: Reading when the request goes out, Data for each fragment,
+	// Finished with 0 when done, 1 when RRF could not open the file, 2 when nothing came back
+	void BedMeshReading()
+	{
+#if HAS_MESH_VIEW
+		meshStatus = MeshReadingText;
+		if (!bedMesh.valid)
+		{
+			UpdateMeshFields();				// a map already shown stays until the new one has arrived
+		}
+#endif
+	}
+
+	void BedMeshData(const char *data, bool first)
+	{
+#if HAS_MESH_VIEW
+		if (first)
+		{
+			ResetBedMesh();
+			if (!ParseBedMeshHeader(data)) { return; }
+		}
+		if (meshReader.headerDone) { ParseBedMeshHeights(data); }
+#else
+		UNUSED(data); UNUSED(first);
+#endif
+	}
+
+	void BedMeshFinished(int result)
+	{
+#if HAS_MESH_VIEW
+		if (result == 0 && meshReader.headerDone && bedMesh.probed != 0)
+		{
+			bedMesh.mean = meshReader.sum / (float)bedMesh.probed;
+			const float variance = meshReader.sumSq / (float)bedMesh.probed - bedMesh.mean * bedMesh.mean;
+			bedMesh.deviation = (variance > 0.0f) ? sqrtf(variance) : 0.0f;
+			bedMesh.valid = true;
+			meshStatus = "";
+		}
+		else
+		{
+			ResetBedMesh();
+			meshStatus = (result == 1) ? "No heightmap.csv yet: probe the bed (G29)"
+						: (result == 2) ? "No reply: the mesh map needs RRF 3.6.1 or newer"
+							: "heightmap.csv could not be read";
+		}
+		if (meshView != nullptr && meshView->GetSelected() >= (int)bedMesh.cols * (int)bedMesh.rows) { meshView->Select(-1); }
+		UpdateMeshFields();
+#else
+		UNUSED(result);
+#endif
+	}
+
+	void EndFilamentList(int errorCode)
+	{
+#if HAS_FILAMENT_PAGE
+		filamentListError = errorCode;
+		filamentListReceived = true;
+		UpdateFilamentPage();
+#else
+		UNUSED(errorCode);
+#endif
+	}
+
+	void SetExtruderFilament(size_t extruder, const char *name)
+	{
+#if HAS_FILAMENT_PAGE
+		if (extruder < MaxFilamentExtruders && !extruderFilaments[extruder].Equals(name))
+		{
+			extruderFilaments[extruder].copy(name);
+			UpdateFilamentPage();
+		}
+#else
+		UNUSED(extruder); UNUSED(name);
+#endif
 	}
 
 	void Tick()
@@ -3107,7 +4405,11 @@ namespace UI
 			printingFile.copy(data);
 			if (currentTab == tabStatus && PrintInProgress())
 			{
+#if DISPLAY_X == 800
+				SetNameField(printingFile.c_str());
+#else
 				nameField->SetChanged();
+#endif
 			}
 		}
 	}
@@ -3300,6 +4602,13 @@ namespace UI
 	void UpdateMachineName(const char data[])
 	{
 		machineName.copy(data);
+#if DISPLAY_X == 800
+		if (nameFieldSource == nullptr || nameFieldSource == machineName.c_str())
+		{
+			SetNameField(machineName.c_str());
+			return;
+		}
+#endif
 		nameField->SetChanged();
 	}
 
@@ -3330,12 +4639,15 @@ namespace UI
 		if (printFanButtons[fanIndex] != nullptr) { printFanButtons[fanIndex]->SetPrefix(name); }
 		for (size_t slot = numToolColsUsed; slot < MaxSlots; ++slot)
 		{
-			const uint8_t config = nvData.GetHomeSlotConfig(slot);
+			const uint8_t config = HomeSetConfig(slot);
 			if ((config & 0xF0) == 0x10 && (config & 0x0F) == fanIndex && toolButtons[slot] != nullptr)
 			{
 				toolButtons[slot]->SetText(name);
 			}
 		}
+#if HAS_QUICK_PAGE
+		UpdateQuickTilesFor((uint8_t)(0x10 | fanIndex), true);
+#endif
 		if (fieldBeingAdjusted.IsValid() && fieldBeingAdjusted.GetEvent() == evAdjustFan
 				&& (size_t)fieldBeingAdjusted.GetIParam() == fanIndex)
 		{
@@ -3363,13 +4675,16 @@ namespace UI
 			}
 			for (size_t slot = numToolColsUsed; slot < MaxSlots; ++slot)
 			{
-				const uint8_t config = nvData.GetHomeSlotConfig(slot);
+				const uint8_t config = HomeSetConfig(slot);
 				if ((config & 0xF0) == 0x10 && (config & 0x0F) == fanIndex && homeAuxValues[slot] != nullptr)
 				{
 					if (newlyAvailable) { ApplyHomeAuxSlot(slot); }
 					UpdateField(homeAuxValues[slot], rpm);
 				}
 			}
+#if HAS_QUICK_PAGE
+			UpdateQuickTilesFor((uint8_t)(0x10 | fanIndex), false);
+#endif
 			if (homeSlotPicker != nullptr) { homeSlotPicker->SetAvailability(availableFanMask, availableGpOutMask, availableHomeMacroMask); }
 		}
 #else
@@ -3410,12 +4725,15 @@ namespace UI
 		if (printGpOutButtons[outputIndex] != nullptr) { printGpOutButtons[outputIndex]->SetPrefix(name); }
 		for (size_t slot = numToolColsUsed; slot < MaxSlots; ++slot)
 		{
-			const uint8_t config = nvData.GetHomeSlotConfig(slot);
+			const uint8_t config = HomeSetConfig(slot);
 			if ((config & 0xF0) == 0x20 && (config & 0x0F) == outputIndex && toolButtons[slot] != nullptr)
 			{
 				toolButtons[slot]->SetText(name);
 			}
 		}
+#if HAS_QUICK_PAGE
+		UpdateQuickTilesFor((uint8_t)(0x20 | outputIndex), true);
+#endif
 		if (fieldBeingAdjusted.IsValid() && fieldBeingAdjusted.GetEvent() == evAdjustGpOut
 				&& (size_t)fieldBeingAdjusted.GetIParam() == outputIndex)
 		{
@@ -3458,13 +4776,16 @@ namespace UI
 			}
 			for (size_t slot = numToolColsUsed; slot < MaxSlots; ++slot)
 			{
-				const uint8_t config = nvData.GetHomeSlotConfig(slot);
+				const uint8_t config = HomeSetConfig(slot);
 				if ((config & 0xF0) == 0x20 && (config & 0x0F) == outputIndex && homeAuxValues[slot] != nullptr)
 				{
 					if (newlyAvailable) { ApplyHomeAuxSlot(slot); }
 					UpdateField(homeAuxValues[slot], percent);
 				}
 			}
+#if HAS_QUICK_PAGE
+			UpdateQuickTilesFor((uint8_t)(0x20 | outputIndex), false);
+#endif
 			if (homeSlotPicker != nullptr) { homeSlotPicker->SetAvailability(availableFanMask, availableGpOutMask, availableHomeMacroMask); }
 		}
 #else
@@ -3558,6 +4879,10 @@ namespace UI
 		if (alertMode >= 0)
 		{
 			alertTicks = 0;
+			if (EditingAlertValue())
+			{
+				CloseAlertKeyboard();			// ClearPopup only removes the top popup
+			}
 			mgr.ClearPopup(true, alertPopup);
 			CurrentAlertModeClear();
 			alertMode = -1;
@@ -3570,6 +4895,10 @@ namespace UI
 		if (alertMode >= 0 || displayingResponse)
 		{
 			alertTicks = 0;
+			if (EditingAlertValue())
+			{
+				CloseAlertKeyboard();			// ClearPopup only removes the top popup
+			}
 			mgr.ClearPopup(true, alertPopup);
 			CurrentAlertModeClear();
 			alertMode = -1;
@@ -3771,6 +5100,23 @@ namespace UI
 
 	void ProcessRelease(ButtonPress bp)
 	{
+#if HAS_QUICK_PAGE
+		if (quickHold.IsValid() && !quickTapReplay)
+		{
+			const ButtonPress held = quickHold;
+			const bool opened = quickHoldOpened;
+			quickHold.Clear();
+			if (!opened)
+			{
+				// Short tap: replay the touch and release that were held back, so the tile acts as usual
+				quickTapReplay = true;
+				ProcessTouch(held);
+				ProcessRelease(held);
+				quickTapReplay = false;
+			}
+			return;
+		}
+#endif
 		if (!bp.IsValid())
 		{
 			return;
@@ -3785,6 +5131,8 @@ namespace UI
 		case evTabStatus:
 		case evTabMsg:
 		case evTabSetup:
+		case evTabQuick:
+		case evTabFilaments:
 
 		case evExtrudeAmount:
 		case evExtrudeRate:
@@ -3819,13 +5167,19 @@ namespace UI
 	{
 		if (bp.IsValid())
 		{
+#if HAS_QUICK_PAGE
+			if (!quickTapReplay && QuickTileTouched(bp))
+			{
+				return;
+			}
+#endif
 			ButtonBase *f = bp.GetButton();
 			currentButton = bp;
 			mgr.Press(bp, true);
 			Event ev = (Event)(f->GetEvent());
 
 
-			if (bp.GetEvent() != evAdjustVolume)
+			if (bp.GetEvent() != evAdjustVolume && !quickTapReplay)
 			{
 				TouchBeep();		// give audible feedback of the touch, unless adjusting the volume
 			}
@@ -3840,6 +5194,8 @@ namespace UI
 			case evTabStatus:
 			case evTabMsg:
 			case evTabSetup:
+			case evTabQuick:
+			case evTabFilaments:
 				if (ChangePage(f))
 				{
 					currentButton.Clear();						// keep the button highlighted after it is released
@@ -4099,25 +5455,183 @@ namespace UI
 					if (slot < MaxSlots && slot >= numToolColsUsed && homeSlotPopup != nullptr && homeSlotPicker != nullptr)
 					{
 						homeSlotBeingConfigured = slot;
+#if HAS_QUICK_PAGE
+						quickTileBeingConfigured = NumQuickTiles;
+#endif
 						FileManager::RefreshMacrosList();
 						homeSlotPicker->SetAvailability(availableFanMask, availableGpOutMask, availableHomeMacroMask);
-						homeSlotPicker->SetSelected(nvData.GetHomeSlotConfig(slot));
+						homeSlotPicker->SetHeaters(homeHeaterDesc, numToolColsUsed);
+#if HAS_MESH_VIEW
+						homeSlotPicker->SetExtra(MeshMapSlotConfig, "Bed map");
+#endif
+						homeSlotPicker->SetSelected(HomeSetConfig(slot));
 						mgr.SetPopup(homeSlotPopup, AutoPlace, AutoPlace);
 					}
 				}
 				break;
 
 			case evAssignHomeSlot:
-				if (homeSlotBeingConfigured < MaxSlots && homeSlotBeingConfigured >= numToolColsUsed)
 				{
-					nvData.SetHomeSlotConfig(homeSlotBeingConfigured, (uint8_t)bp.GetIParam());
-					SaveSettings();
-					ApplyHomeAuxSlot(homeSlotBeingConfigured);
+					uint8_t value = (uint8_t)bp.GetIParam();
+					bool apply = true;
+#if HAS_QUICK_PAGE
+					if (value == HomeSlotPickerField::BrowseMacros)
+					{
+						// Pick the macro in the macro browser; evMacro then assigns it
+						macroPickTarget = (quickTileBeingConfigured < NumQuickTiles) ? (uint8_t)(0x80 | quickTileBeingConfigured)
+										: (homeSlotBeingConfigured < MaxSlots) ? (uint8_t)homeSlotBeingConfigured : MacroPickNone;
+						homeSlotBeingConfigured = MaxSlots;
+						quickTileBeingConfigured = NumQuickTiles;
+						mgr.ClearPopup();
+						currentButton.Clear();
+						if (macroPickTarget != MacroPickNone)
+						{
+							FileManager::DisplayMacrosList();
+						}
+						break;
+					}
+					if ((value & 0xF0) == 0x30)
+					{
+						// Root macro: store its file name, so the slot does not depend on the order of the macro list
+						const size_t m = value & 0x0F;
+						value = (m < 8 && !homeMacroFiles[m].IsEmpty()) ? MacroRefConfig(homeMacroFiles[m].c_str()) : 0;
+						if (value == 0)
+						{
+							ErrorBeep();
+							apply = false;
+						}
+					}
+					if (apply && quickTileBeingConfigured < NumQuickTiles)
+					{
+						nvData.SetQuickSlotConfig(quickTileBeingConfigured, value);
+						SaveSettings();
+						ApplyQuickTiles();
+						apply = false;
+					}
+#endif
+					if (apply && homeSlotBeingConfigured < MaxSlots && homeSlotBeingConfigured >= numToolColsUsed)
+					{
+						if ((value & 0xF0) == 0x40 && (size_t)(value & 0x0F) < numToolColsUsed)
+						{
+							// Pin every heater card where it is now, so moving one heater does not shift the others
+							for (size_t slot = 0; slot < numToolColsUsed; ++slot)
+							{
+								nvData.SetHomeSlotConfig(homeCellOfSet[slot], (uint8_t)(0x40 | slot));
+							}
+							nvData.SetHomeSlotConfig(homeCellOfSet[value & 0x0F], 0);
+						}
+						nvData.SetHomeSlotConfig(homeCellOfSet[homeSlotBeingConfigured], value);
+						SaveSettings();
+						RelayoutHomeCards();
+					}
 				}
 				homeSlotBeingConfigured = MaxSlots;
+#if HAS_QUICK_PAGE
+				quickTileBeingConfigured = NumQuickTiles;
+#endif
 				mgr.ClearPopup();
 				currentButton.Clear();
 				break;
+
+#if HAS_QUICK_PAGE
+			case evConfigureQuickSlot:
+				OpenQuickTilePicker((size_t)bp.GetIParam());
+				break;
+
+#if HAS_FILAMENT_PAGE
+			case evSelectFilamentTool:
+				{
+					const int touched = bp.GetIParam();
+					if (touched < FilamentPageField::FilamentBase)
+					{
+						if ((size_t)touched < numFilamentRows)
+						{
+							selectedFilamentRow = (size_t)touched;
+							UpdateFilamentPage();
+						}
+						break;
+					}
+					const int index = touched - FilamentPageField::FilamentBase;
+					if (index < 0 || (size_t)index >= numFilamentNames || selectedFilamentRow >= numFilamentRows || !FilamentChangeAllowed())
+					{
+						ErrorBeep();
+						break;
+					}
+					const char * const loaded = SelectedToolFilament();
+					if (filamentNames[index].Equals(loaded))
+					{
+						ErrorBeep();							// already loaded
+						break;
+					}
+					pendingFilament = index;
+					if (loaded[0] == 0)
+					{
+						objectsConfirmText.printf("Load %s into T%d?", filamentNames[index].c_str(), filamentRowTool[selectedFilamentRow]);
+					}
+					else
+					{
+						objectsConfirmText.printf("T%d: change %s to %s?", filamentRowTool[selectedFilamentRow], loaded, filamentNames[index].c_str());
+					}
+					PopupAreYouSure(evPickFilament, objectsConfirmText.c_str());
+				}
+				break;
+
+			case evUnloadFilament:
+				if (selectedFilamentRow >= numFilamentRows || SelectedToolFilament()[0] == 0 || !FilamentChangeAllowed())
+				{
+					ErrorBeep();
+					break;
+				}
+				objectsConfirmText.printf("Unload %s from T%d?", SelectedToolFilament(), filamentRowTool[selectedFilamentRow]);
+				PopupAreYouSure(evUnloadFilament, objectsConfirmText.c_str());
+				break;
+#endif
+
+			case evQuickAction:
+				{
+					const size_t action = (size_t)bp.GetIParam();
+					if (action < ARRAY_SIZE(quickActions))
+					{
+						if (quickActions[action].command == nullptr)
+						{
+#if HAS_MESH_VIEW
+							OpenMeshView();						// viewing is fine while printing
+#endif
+						}
+						else if (PrintInProgress())
+						{
+							ErrorBeep();						// homing, probing or motors off would ruin the print
+						}
+						else
+						{
+							SerialIo::Sendf("%s\n", quickActions[action].command);
+#if HAS_MESH_VIEW
+							if (strncmp(quickActions[action].command, "G29", 3) == 0) { ReloadBedMeshWhenIdle(); }
+#endif
+						}
+					}
+				}
+				break;
+
+			case evRunMacroRef:
+				{
+					const size_t n = (size_t)bp.GetIParam();
+					if (macroRefs.IsValid(n))
+					{
+						String<MacroRefs::Length + 2> name;
+						name.copy(macroRefs.path[n]);
+						if ((macroRefs.hasG & (1u << n)) != 0) { name.cat(".g"); }
+						SerialIo::Sendf("M98 P");
+						SerialIo::SendFilename(CondStripDrive(FileManager::GetMacrosRootDir()), name.c_str());
+						SerialIo::SendChar('\n');
+					}
+					else
+					{
+						ErrorBeep();
+					}
+				}
+				break;
+#endif
 #endif
 
 			case evMovePopup:
@@ -4171,7 +5685,7 @@ namespace UI
 				mgr.Press(modernJogStepPress, false);
 				mgr.Press(bp, true);
 				modernJogStepPress = bp;
-				modernJogStep = (float)atof(bp.GetSParam());
+				modernJogStep = SafeStrtof(bp.GetSParam());
 				currentButton.Clear();
 				break;
 
@@ -4179,7 +5693,7 @@ namespace UI
 				mgr.Press(modernFeedratePress, false);
 				mgr.Press(bp, true);
 				modernFeedratePress = bp;
-				modernFeedrateMmS = atoi(bp.GetSParam());
+				modernFeedrateMmS = StrToI32(bp.GetSParam());
 				if (modernFeedrateMmS < 1) { modernFeedrateMmS = 1; }
 				currentButton.Clear();
 				break;
@@ -4196,7 +5710,7 @@ namespace UI
 					const char letter = textButton->GetAxisLetter();
 					if (toupper(letter) == 'Z' && nvData.GetInvertZ())
 					{
-						SerialIo::Sendf("G91 G1 %s%c%.3f F%d G90\n", islower(letter) ? "'" : "", letter, (double)-atof(bp.GetSParam()), nvData.GetFeedrate());
+						SerialIo::Sendf("G91 G1 %s%c%.3f F%d G90\n", islower(letter) ? "'" : "", letter, (double)-SafeStrtof(bp.GetSParam()), nvData.GetFeedrate());
 					}
 					else
 					{
@@ -4273,6 +5787,9 @@ namespace UI
 				break;
 
 			case evListMacros:
+#if HAS_QUICK_PAGE
+				macroPickTarget = MacroPickNone;
+#endif
 				FileManager::DisplayMacrosList();
 				break;
 
@@ -4283,6 +5800,69 @@ namespace UI
 			case evFactoryReset:
 				PopupAreYouSure(ev, strings->confirmFactoryReset);
 				break;
+
+#if DISPLAY_X == 800
+			case evObjectsPopup:
+				selectedBuildObject = (currentBuildObject >= 0 && currentBuildObject < (int)numBuildObjects) ? currentBuildObject : -1;
+				UpdateObjectsView();
+				mgr.SetPopup(objectsPopup, 0, 0);
+				break;
+
+#if HAS_MESH_VIEW
+			case evMeshView:
+				{
+					const int command = bp.GetIParam();
+					switch (command)
+					{
+					case MeshViewField::CmdOpen:
+						OpenMeshView();
+						break;
+					case MeshViewField::CmdView:
+						meshView->Toggle3D();
+						break;
+					case MeshViewField::CmdRotate:
+						if (meshView->Is3D()) { meshView->Rotate(); } else { meshView->Toggle3D(); }
+						break;
+					case MeshViewField::CmdProbe:
+						if (PrintInProgress()) { ErrorBeep(); }
+						else { PopupAreYouSure(evProbeMesh, "Probe the bed now (G29)?"); }
+						break;
+					case MeshViewField::CmdLoad:
+						RequestBedMesh();
+						break;
+					default:
+						meshView->Select((meshView->GetSelected() == command) ? -1 : command);
+						break;
+					}
+				}
+				break;
+#endif
+
+			case evSelectObject:
+				selectedBuildObject = (int)bp.GetIndex();
+				UpdateObjectsView();
+				break;
+
+			case evObjectStep:
+				if (numBuildObjects != 0)
+				{
+					const int n = (int)numBuildObjects;
+					selectedBuildObject = (selectedBuildObject < 0)
+											? ((bp.GetIParam() > 0) ? 0 : n - 1)
+											: (selectedBuildObject + bp.GetIParam() + n) % n;
+					UpdateObjectsView();
+				}
+				break;
+
+			case evCancelObject:
+				if (selectedBuildObject >= 0 && selectedBuildObject < (int)numBuildObjects && !buildObjects[selectedBuildObject].cancelled)
+				{
+					objectToCancel = selectedBuildObject;
+					objectsConfirmText.printf("Stop printing #%d %s", objectToCancel, buildObjectNames[objectToCancel].c_str());
+					PopupAreYouSure(ev, objectsConfirmText.c_str());
+				}
+				break;
+#endif
 
 			case evSelectBed:
 				{
@@ -4375,6 +5955,44 @@ namespace UI
 			case evMacroControlPage:
 				{
 					const char *fileName = bp.GetSParam();
+#if HAS_QUICK_PAGE
+					if (ev == evMacro && macroPickTarget != MacroPickNone && fileName != nullptr && fileName[0] != '*')
+					{
+						// The macro browser was opened from the slot picker: assign the file instead of running it
+						const char *root = FileManager::GetMacrosRootDir();
+						const char *dir = FileManager::GetMacrosDir();
+						const size_t rootLen = strlen(root);
+						if (strncmp(dir, root, rootLen) == 0) { dir += rootLen; }
+						while (*dir == '/') { ++dir; }
+						String<96> rel;
+						bool tooLong = rel.copy(dir);
+						if (!rel.IsEmpty()) { tooLong = rel.cat('/') || tooLong; }
+						tooLong = rel.cat(fileName) || tooLong;
+						const uint8_t config = tooLong ? 0 : MacroRefConfig(rel.c_str());
+						const uint8_t target = macroPickTarget;
+						macroPickTarget = MacroPickNone;
+						if (config == 0)
+						{
+							ErrorBeep();
+							MessageLog::AppendMessage(MessageLog::LogLevel::Normal, "Error: macro path too long or too many macros on slots");
+						}
+						else if ((target & 0x80) != 0)
+						{
+							nvData.SetQuickSlotConfig(target & 0x7F, config);
+							SaveSettings();
+							ApplyQuickTiles();
+						}
+						else if (target < MaxSlots && target >= numToolColsUsed)
+						{
+							nvData.SetHomeSlotConfig(homeCellOfSet[target], config);
+							SaveSettings();
+							RelayoutHomeCards();
+						}
+						mgr.ClearPopup();
+						currentButton.Clear();
+						break;
+					}
+#endif
 					if (fileName != nullptr)
 					{
 						if (fileName[0] == '*')		// if it's a directory
@@ -4427,6 +6045,10 @@ namespace UI
 #if DISPLAY_X == 800
 				homeSlotBeingConfigured = MaxSlots;
 #endif
+#if HAS_QUICK_PAGE
+				quickTileBeingConfigured = NumQuickTiles;
+				macroPickTarget = MacroPickNone;
+#endif
 				eventToConfirm = evNull;
 				currentFile = nullptr;
 				CurrentButtonReleased();
@@ -4466,7 +6088,14 @@ namespace UI
 				break;
 
 			case evKeyboard:
+#if DISPLAY_X == 800
+				// Console keyboard hide/show button
+				consoleKeyboardVisible = !consoleKeyboardVisible;
+				ApplyConsoleKeyboardLayout();
+				mgr.Refresh(true);
+#else
 				ShowKeyboard();
+#endif
 				break;
 
 			case evInvertX:
@@ -4652,6 +6281,53 @@ namespace UI
 					FactoryReset();
 					break;
 
+#if HAS_FILAMENT_PAGE
+				case evPickFilament:
+					if (pendingFilament >= 0 && (size_t)pendingFilament < numFilamentNames && selectedFilamentRow < numFilamentRows)
+					{
+						// Select the tool, unload the old filament, load the new one and apply its config.g
+						SerialIo::Sendf("T%d\n", filamentRowTool[selectedFilamentRow]);
+						if (SelectedToolFilament()[0] != 0)
+						{
+							SerialIo::Sendf("M702\n");
+						}
+						SerialIo::Sendf("M701 S\"%s\"\nM703\n", filamentNames[pendingFilament].c_str());
+						RequestExtruderFilaments();
+					}
+					pendingFilament = -1;
+					break;
+
+				case evUnloadFilament:
+					if (selectedFilamentRow < numFilamentRows)
+					{
+						SerialIo::Sendf("T%d\nM702\n", filamentRowTool[selectedFilamentRow]);
+						RequestExtruderFilaments();
+					}
+					break;
+#endif
+
+#if HAS_MESH_VIEW
+				case evProbeMesh:
+					SerialIo::Sendf("G29\n");
+					ReloadBedMeshWhenIdle();
+					meshStatus = MeshProbingText;
+					ResetBedMesh();
+					UpdateMeshFields();
+					break;
+#endif
+
+#if DISPLAY_X == 800
+				case evCancelObject:
+					if (objectToCancel >= 0)
+					{
+						SerialIo::Sendf("M486 P%d\n", objectToCancel);
+						buildObjects[objectToCancel].cancelled = true;	// shown at once; the next job report confirms it
+						objectToCancel = -1;
+						UpdateObjectsView();
+					}
+					break;
+#endif
+
 				case evDeleteFile:
 					if (currentFile != nullptr)
 					{
@@ -4738,6 +6414,14 @@ namespace UI
 				break;
 
 			case evSendKeyboardCommand:
+				if (EditingAlertValue())
+				{
+					// Enter on the alert keyboard: hand the value to the alert and close the
+					// keyboard so the alert's OK button is visible again. Not added to history.
+					PopupEditData(userCommandBuffers[currentUserCommandBuffer].c_str());
+					CloseAlertKeyboard();
+					break;
+				}
 				if (userCommandBuffers[currentUserCommandBuffer].strlen() != 0)
 				{
 					if (keyboardDataHandler)
@@ -4772,6 +6456,17 @@ namespace UI
 
 			case evEditAlert:
 				keyboardDataHandler = PopupEditData;
+				// Start from the alert's current value, not whatever was left in the console line
+				userCommandBuffers[currentUserCommandBuffer].copy(alertPopup->GetValueText());
+				if (popupUserCommandField != nullptr)
+				{
+					popupUserCommandField->SetLabel(userCommandBuffers[currentUserCommandBuffer].c_str());
+				}
+				// Popup key rows must match the shared shift state
+				for (size_t i = 0; i < 4; ++i)
+				{
+					if (keyboardRows[i] != nullptr) keyboardRows[i]->ChangeText(currentKeyboard[i + (keyboardShifted ? 4 : 0)]);
+				}
 				mgr.SetPopup(keyboardPopup, AutoPlace, keyboardPopupY);
 				keyboardIsDisplayed = true;
 				break;
@@ -4842,6 +6537,8 @@ namespace UI
 			case evTabStatus:
 			case evTabMsg:
 			case evTabSetup:
+			case evTabQuick:
+			case evTabFilaments:
 				StopAdjusting();
 				TouchBeep();
 				{
@@ -4948,18 +6645,17 @@ namespace UI
 	void UpdateFileButton(bool filesNotMacros, unsigned int buttonIndex, const char * _ecv_array null text, const char * _ecv_array null param)
 	{
 #if DISPLAY_X == 800
-		if (!filesNotMacros && buttonIndex < 8)
+		// Root macros for the slot picker; a subfolder being browsed must not replace them
+		if (!filesNotMacros && buttonIndex < 8 && strcmp(FileManager::GetMacrosDir(), FileManager::GetMacrosRootDir()) == 0)
 		{
 			const uint8_t bit = (uint8_t)(1u << buttonIndex);
 			if (text != nullptr && param != nullptr && param[0] != '*')
 			{
-				homeMacroNames[buttonIndex].copy(text);
 				homeMacroFiles[buttonIndex].copy(param);
 				availableHomeMacroMask |= bit;
 			}
 			else
 			{
-				homeMacroNames[buttonIndex].Clear();
 				homeMacroFiles[buttonIndex].Clear();
 				availableHomeMacroMask &= (uint8_t)~bit;
 			}
@@ -4970,7 +6666,7 @@ namespace UI
 			}
 			for (size_t slot = numToolColsUsed; slot < MaxSlots; ++slot)
 			{
-				const uint8_t config = nvData.GetHomeSlotConfig(slot);
+				const uint8_t config = HomeSetConfig(slot);
 				if ((config & 0xF0) == 0x30 && (config & 0x0F) == buttonIndex) { ApplyHomeAuxSlot(slot); }
 			}
 		}
@@ -5076,6 +6772,8 @@ namespace UI
 		{
 			toolButtons[i]->SetColours(colours->buttonTextColour, colours->buttonImageBackColour);
 #if DISPLAY_X == 800
+			toolButtons[i]->SetIconColours(colours->heaterOffColour, colours->popupButtonBackColour);
+			if (homeCardPanels[i] != nullptr) homeCardPanels[i]->SetBorderColour(colours->buttonTextBackColour);
 			currentTemps[i]->SetColours(colours->infoTextColour, colours->buttonTextBackColour);
 			activeTemps[i]->SetColours(colours->buttonTextColour, colours->popupButtonBackColour);
 			standbyTemps[i]->SetColours(colours->buttonTextColour, colours->popupButtonBackColour);
@@ -5129,6 +6827,7 @@ namespace UI
 		if (slot < MaxSlots && bedOrChamber->heater > -1) {
 			bedOrChamber->slot = slot;
 #if DISPLAY_X == 800
+			homeHeaterDesc[slot] = (uint8_t)((isBed ? 0x80 : 0xC0) | (count > 1 ? 0x20 : 0) | (bedOrChamber->index & 0x1F));
 			SetHomeToolButtonNormalGeometry(slot);
 			mgr.Show(homeAuxValues[slot], false);
 			mgr.Show(toolButtons[slot], true);
@@ -5157,10 +6856,19 @@ namespace UI
 #else
 			toolButtons[slot]->SetIcon(isBed ? IconBed : IconChamber);
 #endif
-			toolButtons[slot]->SetIntVal(bedOrChamber->index);
 #if DISPLAY_X == 800
-			toolButtons[slot]->SetPrintText(false);
+			if (count > 1)
+			{
+				toolButtons[slot]->SetIntPrefix(isBed ? "Bed " : "Chamber ");
+				toolButtons[slot]->SetIntVal(bedOrChamber->index);
+			}
+			else
+			{
+				toolButtons[slot]->SetText(isBed ? "Bed" : "Chamber");
+			}
+			toolButtons[slot]->SetPrintText(true);
 #else
+			toolButtons[slot]->SetIntVal(bedOrChamber->index);
 			toolButtons[slot]->SetPrintText(count > 1);
 #endif
 
@@ -5179,7 +6887,12 @@ namespace UI
 		{
 			bedCount = AddBedOrChamber(firstBed, slot);
 		}
+#if DISPLAY_X == 800
+		size_t tuneCell = 1;		// Print page tuning grid: cell 0 is SPD, extruders follow
+		OM::IterateToolsWhile([&slot, &tuneCell](OM::Tool*& tool, size_t)
+#else
 		OM::IterateToolsWhile([&slot](OM::Tool*& tool, size_t)
+#endif
 		{
 			tool->slot = slot;
 			const bool hasHeater = tool->heaters[0] != nullptr;
@@ -5188,6 +6901,7 @@ namespace UI
 			if (slot < MaxSlots)
 			{
 #if DISPLAY_X == 800
+				homeHeaterDesc[slot] = (uint8_t)(tool->index & 0x7F);
 				SetHomeToolButtonNormalGeometry(slot);
 				mgr.Show(homeAuxValues[slot], false);
 				if (printTempTitles[slot] != nullptr)
@@ -5199,6 +6913,9 @@ namespace UI
 				}
 #endif
 				toolButtons[slot]->SetEvent(evSelectHead, tool->index);
+#if DISPLAY_X == 800
+				toolButtons[slot]->SetIntPrefix("T");
+#endif
 				toolButtons[slot]->SetIntVal(tool->index);
 #if DISPLAY_X == 800
 				// Show the tool index beside the nozzle/spindle icon so all
@@ -5219,7 +6936,13 @@ namespace UI
 #endif
 
 #if DISPLAY_X == 800
-				mgr.Show(extrusionFactors[slot], hasExtruder);
+				// Two rows of six: SPD + up to 11 extrusion factors.
+				mgr.Show(extrusionFactors[slot], hasExtruder && tuneCell < 12);
+				if (hasExtruder)
+				{
+					PlaceTuningButton(extrusionFactors[slot], tuneCell);
+					++tuneCell;
+				}
 #else
 				mgr.Show(extrusionFactors[slot], hasExtruder);
 #endif
@@ -5311,14 +7034,18 @@ namespace UI
 			mgr.Show(activeTemps[i], false);
 			mgr.Show(standbyTemps[i], false);
 			mgr.Show(extrusionFactors[i], false);
-#if DISPLAY_X == 800
-			ApplyHomeAuxSlot(i);
-#else
+#if DISPLAY_X != 800
 			mgr.Show(toolButtons[i], false);
 #endif
 		}
+#if DISPLAY_X == 800
+		RelayoutHomeCards();
+#endif
 		ResetToolAndHeaterStates();
 		AdjustControlPageMacroButtons();
+#if HAS_FILAMENT_PAGE
+		UpdateFilamentPage();
+#endif
 	}
 
 	void SetSpindleActive(size_t spindleIndex, int32_t activeRpm)
@@ -5464,6 +7191,14 @@ namespace UI
 			return;
 		}
 		tool->status = status;
+#if DISPLAY_X == 800
+		// The active tool's card gets an accent outline; heater state stays on the icon chip
+		if (tool->slot < MaxSlots && homeCardPanels[tool->slot] != nullptr)
+		{
+			homeCardPanels[tool->slot]->SetBorderColour(
+					(status == OM::ToolStatus::active) ? colours->accentColour : colours->buttonTextBackColour);
+		}
+#else
 		Colour c = (status == OM::ToolStatus::standby) ? colours->standbyBackColour
 					: (status == OM::ToolStatus::active) ? colours->activeBackColour
 					: colours->buttonImageBackColour;
@@ -5471,6 +7206,7 @@ namespace UI
 		{
 			toolButtons[tool->slot]->SetColours(colours->buttonTextColour, c);
 		}
+#endif
 	}
 
 	void SetToolExtruder(size_t toolIndex, uint8_t extruder)

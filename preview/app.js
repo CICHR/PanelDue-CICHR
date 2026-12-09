@@ -22,6 +22,12 @@
     macro:'<rect x="4" y="5" width="16" height="14" rx="1"/><path d="m7 9 3 3-3 3M12 15h5"/>',
     pause:'<path d="M8 5v14M16 5v14"/>',
     play:'<path d="m8 5 11 7-11 7z"/>',
+    shift:'<path d="M12 4 4 12h4v7h8v-7h4z"/>',
+    backspace:'<path d="M3 12 8 6h13v12H8z"/><path d="m11 9 6 6M17 9l-6 6"/>',
+    enter:'<path d="M20 5v8H5"/><path d="m9 9-4 4 4 4"/>',
+    keyboard:'<rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8"/>',
+    objects:'<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M6 9h5v4H6zM14 8h4v2h-4z"/><path d="M14 13h4v4h-4zM14 13l4 4M18 13l-4 4"/>',
+    kbhide:'<rect x="3" y="3" width="18" height="11" rx="2"/><path d="M7 7h.01M11 7h.01M15 7h.01M9 11h6"/><path d="m9 18 3 3 3-3"/>',
     left:'<path d="m15 5-7 7 7 7"/>', right:'<path d="m9 5 7 7-7 7"/>', up:'<path d="m5 15 7-7 7 7"/>', down:'<path d="m5 9 7 7 7-7"/>'
   };
   const svg = n => `<svg viewBox="0 0 24 24">${icons[n] || ''}</svg>`;
@@ -44,6 +50,7 @@
       <div class="page" id="page-console"></div>
       <div class="page" id="page-settings"></div>
       <div class="motion" id="motion"></div>
+      <div class="motion" id="objects"></div>
       <div class="dimmer" id="dimmer"></div>
       <div class="adjust-popup" id="adjustPopup"></div>
       <div class="slot-popup" id="slotPopup"></div>
@@ -63,9 +70,12 @@
       const x = 102 + (i%4)*172;
       const y = 64 + Math.floor(i/4)*92;
       const t = cfg.temperatures[i];
-      h += `<div class="panel home-card" style="left:${x}px;top:${y}px">`;
+      const isActiveTool = t && t.type === 'tool' && t.index === cfg.activeTool;
+      h += `<div class="panel home-card${isActiveTool ? ' act' : ''}" style="left:${x}px;top:${y}px">`;
       if (t) {
-        h += `<div class="slot-title">${svg(t.icon || (t.type==='bed'?'bed':'nozzle'))}${t.type==='bed' ? '' : `<span>${esc(t.index ?? i)}</span>`}</div>`;
+        // State-coloured icon chip + left-aligned "T0" / "Bed" label (VectorIconButton iconChip)
+        const label = t.type === 'bed' ? 'Bed' : t.type === 'chamber' ? 'Chamber' : `T${t.index ?? i}`;
+        h += `<div class="slot-title st-${esc(t.state || 'off')}"><i class="chip">${svg(t.icon || (t.type==='bed'?'bed':'nozzle'))}</i><span>${label}</span></div>`;
         h += `<div class="live-temp">${Number(t.current).toFixed(1)}°C</div>`;
         h += `<button class="setpoint active-temp" data-adjust="temp-active" data-index="${i}">A ${Math.round(t.active)}°</button>`;
         h += `<button class="setpoint standby-temp" data-adjust="temp-standby" data-index="${i}">S ${Math.round(t.standby)}°</button>`;
@@ -92,7 +102,6 @@
     h += `<div class="panel machine-panel"><div class="caption">${machineTitle}</div><div class="not-homed">${homedText}</div><div class="axis x">X${cfg.position.x.toFixed(1)} mm</div><div class="axis y">Y${cfg.position.y.toFixed(1)} mm</div><div class="axis z">Z${cfg.position.z.toFixed(1)} mm</div></div>`;
     h += `<button class="hw-button home-action act-files">${svg('files')}<span>Files</span></button>`;
     h += `<button class="hw-button home-action act-move" id="openMotion">${svg('move')}<span>Move</span></button>`;
-    h += `<button class="hw-button home-action act-extrude">${svg('extrude')}<span>Extrude</span></button>`;
     h += `<button class="hw-button home-action act-macros">${svg('macro')}<span>Macros</span></button>`;
     el.innerHTML = h;
   }
@@ -105,24 +114,99 @@
       h += `<div class="panel print-temp" style="left:${x}px"><div class="pt-title">${svg(t.icon || (t.type==='bed'?'bed':'nozzle'))}${t.type==='bed' ? '' : `<span>${esc(t.index ?? i)}</span>`}</div><div class="pt-value">${Number(t.current).toFixed(1)}°C</div></div>`;
     }
     h += `<div class="panel job-panel"><div class="job-title">JOB / POSITION</div><div class="job-axis job-x">X${cfg.position.x.toFixed(1)} mm</div><div class="job-axis job-y">Y${cfg.position.y.toFixed(1)} mm</div><div class="job-axis job-z">Z${cfg.position.z.toFixed(1)} mm</div><div class="job-time">Time ${esc(cfg.elapsed)}</div><div class="job-eta">ETA ${esc(cfg.eta)}</div><div class="job-progress">Progress ${Math.round(cfg.progress)}%</div><div class="progress-track"><i style="width:${Math.max(0,Math.min(100,cfg.progress))}%"></i></div></div>`;
-    h += `<button class="hw-button print-action pa1">${svg('move')}Baby Z</button><button class="hw-button print-action pa2">${svg('pause')}Pause</button><button class="hw-button print-action pa3">${svg('stop')}Cancel</button><button class="hw-button print-action pa4">${svg('print')}Reprint</button><button class="hw-button print-action pa5" data-adjust="speed">Speed ${Math.round(cfg.speed)}%</button>`;
+    h += `<button class="hw-button print-action pa1">${svg('move')}Baby Z</button><button class="hw-button print-action pa2">${svg('pause')}Pause</button><button class="hw-button print-action pa3">${svg('stop')}Cancel</button><button class="hw-button print-action pa4">${svg('print')}Reprint</button><button class="hw-button print-action pa5" id="openObjects">${svg('objects')}Objects</button>`;
     h += `<div class="io-heading fans-title">FANS</div><div class="io-heading outs-title">OUTPUTS</div>`;
     cfg.fans.slice(0,8).forEach((f,i)=>{ const col=i&3,rowTop=i<4?262:304,x=102+col*172; h += `<div class="io-name" style="left:${x+4}px;top:${rowTop}px">${esc(f.name || `F${i}`)}</div><button class="io-button" style="left:${x}px;top:${rowTop+19}px" data-adjust="fan" data-index="${i}">${svg('fan')}<span>${Math.round(f.value)}%</span></button>`; });
     cfg.outputs.slice(0,8).forEach((o,i)=>{ const col=i&3,rowTop=i<4?369:411,x=102+col*172; h += `<div class="io-name" style="left:${x+4}px;top:${rowTop}px">${esc(o.name || `Output ${i}`)}</div><button class="io-button" style="left:${x}px;top:${rowTop+19}px" data-adjust="output" data-index="${i}">${svg('output')}<span>${Math.round(o.value)}%</span></button>`; });
     el.innerHTML=h;
   }
 
+  // Console: geometry mirrors CreateConsoleKeyboardFields / ApplyConsoleKeyboardLayout (DISPLAY_X == 800)
+  const KB = { left:103, top:248, keyW:53, keyH:42, hStep:57, vStep:46, width:680, bar:202, barH:42, hideW:80, enterW:160, spaceW:318 };
+  const LOG_ROWS = 16, LOG_ROWS_KB = 6;
+  let kbVisible = true, kbShift = false, cmd = 'M106 P0 S0.5';
+  const logLines = [['5m12','PanelDue CICHR connected'],['5m11','RepRapFirmware object model ready'],['4m40','M115'],
+    ['4m40','FIRMWARE_NAME: RepRapFirmware for Duet 3 MB6HC FIRMWARE_VERSION: 3.5.4'],['3m02','G28'],['2m55','ok'],
+    ['2m10','M291 P"Load PETG-CF into T3?" S4'],['1m48','M98 P"Load filament.g"'],['1m30','T3 heating to 260C'],
+    ['1m02','Filament loaded'],['0m41','M122'],['0m40','Driver 0: standstill, SG min n/a'],['0m40','Driver 1: standstill, SG min n/a'],
+    ['0m22','M114'],['0m22','X:133.000 Y:443.300 Z:35.200 E0:0.0'],['0m05','ok']];
+  const keysEN = ["1234567890-+","QWERTYUIOP[]","ASDFGHJKL:@","ZXCVBNM,./","!\"#$%^&*()_=","qwertyuiop{}","asdfghjkl;'","zxcvbnm<>?"];
   function renderConsole() {
     const el=document.getElementById('page-console');
     let h=`<div class="console-title">Console</div>`;
-    const lines=[['00:00','PanelDue CICHR connected'],['00:01','RepRapFirmware object model ready'],['00:03','ok'],['00:07','M115'],['00:07','FIRMWARE_NAME: RepRapFirmware'],['00:08','ok'],['00:12','']];
-    lines.forEach((l,i)=>{ const y=60+i*21; h+=`<div class="console-line" style="top:${y}px"><span class="time">${l[0]}</span>${esc(l[1])}</div>`; });
-    h+=`<div class="console-input" id="consoleInput">_</div>`;
-    const rows=['QWERTYUIOP[]','ASDFGHJKL;\'','ZXCVBNM,./','1234567890-'];
-    rows.forEach((row,ri)=>{ [...row].forEach((ch,ci)=>{ if(ci>11)return; h+=`<button class="key" data-key="${esc(ch)}" style="left:${106+ci*50}px;top:${279+ri*41}px;width:46px">${esc(ch)}</button>`; }); });
-    h+=`<button class="key" data-key="BACK" style="left:722px;top:279px;width:58px">⌫</button>`;
-    h+=`<button class="key" data-key="UP" style="left:712px;top:361px;width:68px">↑</button><button class="key" data-key="DOWN" style="left:712px;top:402px;width:68px">↓</button>`;
-    h+=`<button class="key" data-key="SHIFT" style="left:106px;top:443px;width:131px">Shift</button><button class="key" data-key="SPACE" style="left:241px;top:443px;width:262px"></button><button class="key" data-key="ENTER" style="left:507px;top:443px;width:131px">↵</button>`;
+    const first = kbVisible ? LOG_ROWS - LOG_ROWS_KB : 0;
+    logLines.slice(first).forEach((l,i)=>{ h+=`<div class="console-line" style="top:${70+i*21}px"><span class="time">${esc(l[0])}</span>${esc(l[1])}</div>`; });
+    const L=KB.left, by=KB.top+4*KB.vStep;
+    const barL = kbVisible ? L : L+KB.hideW+4+2*KB.hStep, barT = kbVisible ? KB.bar : by, barW = kbVisible ? KB.width : KB.spaceW;
+    h+=`<div class="kb-bar" style="left:${barL}px;top:${barT}px;width:${barW}px"><span id="consoleInput">${esc(cmd)}_</span></div>`;
+    if (kbVisible) {
+      for (let r=0;r<4;r++) {
+        const row = keysEN[r + (kbShift?4:0)];
+        const x0 = r===2 ? L+Math.floor(KB.hStep/2) : r===3 ? L+KB.hStep : L;
+        [...row].forEach((ch,ci)=>{ h+=`<button class="kb-key" data-key="${esc(ch)}" style="left:${x0+ci*KB.hStep}px;top:${KB.top+r*KB.vStep}px;width:${KB.keyW}px">${esc(ch)}</button>`; });
+      }
+      const sy=KB.top+3*KB.vStep;
+      h+=`<button class="kb-key fn${kbShift?' on':''}" data-key="SHIFT" style="left:${L}px;top:${sy}px;width:${KB.keyW}px">${svg('shift')}</button>`;
+      h+=`<button class="kb-key fn" data-key="BACK" style="left:${L+KB.width-KB.keyW}px;top:${sy}px;width:${KB.keyW}px">${svg('backspace')}</button>`;
+      h+=`<button class="kb-key" data-key="SPACE" style="left:${L+KB.hideW+4+2*KB.hStep}px;top:${by}px;width:${KB.spaceW}px"></button>`;
+    }
+    h+=`<button class="kb-key fn" data-key="KB" style="left:${L}px;top:${by}px;width:${KB.hideW}px">${svg(kbVisible?'kbhide':'keyboard')}</button>`;
+    h+=`<button class="kb-key fn" data-key="UP" style="left:${L+KB.hideW+4}px;top:${by}px;width:${KB.keyW}px">${svg('up')}</button>`;
+    h+=`<button class="kb-key fn" data-key="DOWN" style="left:${L+KB.hideW+4+KB.hStep}px;top:${by}px;width:${KB.keyW}px">${svg('down')}</button>`;
+    h+=`<button class="kb-key enter" data-key="ENTER" style="left:${L+KB.width-KB.enterW}px;top:${by}px;width:${KB.enterW}px">${svg('enter')}<span>Enter</span></button>`;
+    el.innerHTML=h;
+  }
+  function consoleKey(k){
+    if(k==='KB'){kbVisible=!kbVisible;}
+    else if(k==='SHIFT'){kbShift=!kbShift;}
+    else if(k==='BACK'){cmd=cmd.slice(0,-1);}
+    else if(k==='SPACE'){cmd+=' ';}
+    else if(k==='ENTER'){if(cmd){logLines.push(['0m00',cmd]);logLines.shift();cmd='';}}
+    else if(k!=='UP'&&k!=='DOWN'){cmd+=k;}
+    renderConsole();
+  }
+
+  // Cancel objects: geometry mirrors CreateObjectsPopup / ObjectMapField (DISPLAY_X == 800)
+  let selObj = -1;
+  function objMap(fx, fy, fw, fh, view) {
+    const w=fw-8, h=fh-8, vw=view[1]-view[0], vh=view[3]-view[2];
+    const scale=Math.min(w/vw, h/vh), ox=4+Math.floor((w-vw*scale)/2), oy=4+Math.floor((h-vh*scale)/2);
+    const X=v=>ox+Math.floor((v-view[0])*scale), Y=v=>oy+Math.floor((view[3]-v)*scale);
+    const b=cfg.bed;
+    let h2=`<div class="omap" style="left:${fx}px;top:${fy}px;width:${fw}px;height:${fh}px">`;
+    const px1=X(b.xMin),px2=X(b.xMax),py1=Y(b.yMax),py2=Y(b.yMin);
+    const step = scale*10>=30 ? 10 : scale*50>=30 ? 50 : 100;
+    h2+=`<div class="oplate" style="left:${px1}px;top:${py1}px;width:${px2-px1+1}px;height:${py2-py1+1}px;background-size:${step*scale}px ${step*scale}px;background-position:${(Math.ceil(b.xMin/step)*step-b.xMin)*scale}px ${(b.yMax-Math.floor(b.yMax/step)*step)*scale}px"></div>`;
+    const order=cfg.buildObjects.map((o,i)=>i).sort((a,b2)=>((a===selObj||a===cfg.currentObject)?1:0)-((b2===selObj||b2===cfg.currentObject)?1:0));
+    for (const i of order) {
+      const o=cfg.buildObjects[i];
+      let x1=X(o.x[0]),x2=X(o.x[1]),y1=Y(o.y[1]),y2=Y(o.y[0]);
+      if(x2-x1<5){const c2=(x1+x2)>>1;x1=c2-2;x2=c2+2;} if(y2-y1<5){const c2=(y1+y2)>>1;y1=c2-2;y2=c2+2;}
+      const cls=['oobj', o.cancelled?'cancel':'', i===selObj?'sel':'', i===cfg.currentObject?'cur':''].join(' ');
+      const label = !o.cancelled && x2-x1>=30 && y2-y1>=25 ? i : '';
+      h2+=`<div class="${cls}" data-obj="${i}" style="left:${x1}px;top:${y1}px;width:${x2-x1+1}px;height:${y2-y1+1}px">${label}${o.cancelled?'<svg viewBox="0 0 10 10" preserveAspectRatio="none"><path d="M0 0 10 10M10 0 0 10"/></svg>':''}</div>`;
+    }
+    return h2+'</div>';
+  }
+  function renderObjects() {
+    const el=document.getElementById('objects'), b=cfg.bed, n=cfg.buildObjects.length;
+    const plate=[b.xMin,b.xMax,b.yMin,b.yMax];
+    const focus = selObj>=0 ? selObj : cfg.currentObject;
+    let zoom=plate;
+    if (focus>=0) { const o=cfg.buildObjects[focus], cx=(o.x[0]+o.x[1])/2, cy=(o.y[0]+o.y[1])/2;
+      const hy=Math.max(20,Math.max(o.x[1]-o.x[0],o.y[1]-o.y[0])*1.25), hx=hy*(409/309); zoom=[cx-hx,cx+hx,cy-hy,cy+hy]; }
+    let info, canCancel=false;
+    if (!n) info='No labelled objects in this job';
+    else if (selObj<0) info=`${n} objects - tap one to select it`;
+    else { const o=cfg.buildObjects[selObj]; info=`#${selObj} ${o.name}${o.cancelled?' - cancelled':selObj===cfg.currentObject?' - printing':''}`; canCancel=!o.cancelled; }
+    let h=`<button class="stop motion-stop">${svg('stop')}<span>STOP</span></button><div class="motion-title">CANCEL OBJECTS</div><button class="motion-close" id="objectsClose">${svg('close')}</button>`;
+    h+=`<div class="panel" style="left:14px;top:56px;width:330px;height:352px;border-radius:14px"></div><div class="panel" style="left:352px;top:56px;width:434px;height:352px;border-radius:14px"></div>`;
+    h+=`<div class="olabel" style="left:26px">PLATE</div><div class="olabel" style="left:364px">ZOOM</div>`;
+    h+=objMap(26,88,306,310,plate)+objMap(364,88,410,310,zoom);
+    h+=`<div class="panel" style="left:14px;top:414px;width:772px;height:60px;border-radius:14px"></div>`;
+    h+=`<button class="jog-btn" data-ostep="-1" style="left:26px;top:422px;width:56px;height:44px">${svg('left')}</button><button class="jog-btn" data-ostep="1" style="left:88px;top:422px;width:56px;height:44px">${svg('right')}</button>`;
+    h+=`<div class="oinfo">${esc(info)}</div>`;
+    if (canCancel) h+=`<button class="ocancel" id="cancelObject">${svg('close')}<span>Cancel object</span></button>`;
     el.innerHTML=h;
   }
 
@@ -138,7 +222,7 @@
       [s.logLevel,'Calibrate touch'],
       ['Mirror display','Invert display']
     ];
-    let h=`<div class="settings-title">Settings</div><div class="settings-info fwinfo">FW - PanelDue-CICHR v1.0.0 [v3-5.0]</div><div class="settings-info ipinfo">IP ${esc(s.ip)}</div>`;
+    let h=`<div class="settings-title">Settings</div><div class="settings-info fwinfo">FW - PanelDue-CICHR v1.1.0 [v3-5.0]</div><div class="settings-info ipinfo">IP ${esc(s.ip)}</div>`;
     rows.forEach((r,i)=>{const y=82+i*39;h+=`<button class="settings-btn left" style="top:${y}px">${esc(r[0])}</button><button class="settings-btn right" style="top:${y}px">${esc(r[1])}</button>`;});
     h+=`<button class="settings-btn left" data-invert-z style="top:${82+8*39}px">Invert Z: ${s.invertZ?'ON':'OFF'}</button>`;
     h+=`<button class="settings-btn factory" style="top:${82+9*39}px">Clear settings</button>`;
@@ -203,13 +287,18 @@
       const nav=e.target.closest('[data-page]'); if(nav){showPage(nav.dataset.page);return;}
       if(e.target.closest('#openMotion')){document.getElementById('motion').classList.add('active');return;}
       if(e.target.closest('#motionClose')){document.getElementById('motion').classList.remove('active');return;}
+      if(e.target.closest('#openObjects')){selObj=cfg.currentObject;renderObjects();document.getElementById('objects').classList.add('active');return;}
+      if(e.target.closest('#objectsClose')){document.getElementById('objects').classList.remove('active');return;}
+      const ob=e.target.closest('[data-obj]'); if(ob){selObj=Number(ob.dataset.obj);renderObjects();return;}
+      const os=e.target.closest('[data-ostep]'); if(os){const n=cfg.buildObjects.length;if(n){selObj=selObj<0?(os.dataset.ostep>0?0:n-1):(selObj+Number(os.dataset.ostep)+n)%n;renderObjects();}return;}
+      if(e.target.closest('#cancelObject')){if(selObj>=0&&confirm(`Stop printing #${selObj} ${cfg.buildObjects[selObj].name}?`)){cfg.buildObjects[selObj].cancelled=true;renderObjects();}return;}
       const a=e.target.closest('[data-adjust]'); if(a){openAdjust(a.dataset.adjust,Number(a.dataset.index||0));return;}
       const st=e.target.closest('.adjust-step'); if(st&&adjustment){const n=Number(st.dataset.step);if(n===0){closeAdjust();return;}adjustment.set(Math.max(adjustment.min,Math.min(adjustment.max,Math.round(adjustment.get())+n)));renderAdjust();renderHome();renderPrint();return;}
       const slot=e.target.closest('[data-slot]'); if(slot && slot.classList.contains('plus')){openSlot(Number(slot.dataset.slot));return;}
       const pick=e.target.closest('[data-slot-kind]'); if(pick){const slotIndex=Number(pick.dataset.slot),auxIndex=slotIndex-cfg.temperatures.length;if(auxIndex>=0)cfg.homeSlots[auxIndex]={type:pick.dataset.slotKind,index:Number(pick.dataset.index)};closeSlot();renderHome();showPage(page);return;}
       const invertZ=e.target.closest('[data-invert-z]'); if(invertZ){cfg.settings.invertZ=!cfg.settings.invertZ;renderSettings();renderMotion();return;}
       const jog=e.target.closest('[data-jog]'); if(jog){const axis=jog.dataset.jog.toLowerCase(),step=10*Number(jog.dataset.sign);cfg.position[axis]+=step;renderMotion();return;}
-      const key=e.target.closest('[data-key]'); if(key){const inp=document.getElementById('consoleInput');let t=inp.textContent==='_'?'':inp.textContent;if(key.dataset.key==='BACK')t=t.slice(0,-1);else if(key.dataset.key==='SPACE')t+=' ';else if(!['UP','DOWN','SHIFT','ENTER'].includes(key.dataset.key))t+=key.dataset.key;inp.textContent=t+'_';return;}
+      const key=e.target.closest('[data-key]'); if(key){consoleKey(key.dataset.key);return;}
     });
     document.getElementById('dimmer').addEventListener('click',()=>{closeSlot();if(adjustment)closeAdjust();});
   }

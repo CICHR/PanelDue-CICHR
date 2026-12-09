@@ -58,6 +58,14 @@ struct ColourScheme
 
 	Colour stopButtonTextColour;
 	Colour stopButtonBackColour;
+
+	// Home cards: heater state is shown by the icon colour, not by filling the row
+	Colour accentColour;				// active tool outline, primary highlights
+	Colour heaterActiveColour;			// icon colour while a heater is active
+	Colour heaterStandbyColour;
+	Colour heaterTuningColour;
+	Colour heaterFaultColour;
+	Colour heaterOffColour;
 };
 
 const size_t NumColourSchemes = 3;

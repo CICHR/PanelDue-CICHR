@@ -38,7 +38,10 @@ The configuration can simulate:
 - elapsed time and ETA,
 - progress,
 - print speed,
-- settings values.
+- settings values,
+- labelled objects for the cancel-objects screen (`buildObjects`).
+
+The Console page keyboard can be hidden and shown with its keyboard key, as on the panel.
 
 ## Purpose
 

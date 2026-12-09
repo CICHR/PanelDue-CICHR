@@ -51,7 +51,23 @@ namespace UI
 	extern void UpdateDuration(uint32_t duration);
 	extern void UpdateWarmupDuration(uint32_t warmupDuration);
 	extern void SetSimulatedTime(uint32_t simulatedTime);
+	// Cancel objects: job.build from the object model
+	extern void BeginBuildObjects();
+	extern void SetBuildObjectName(size_t index, const char *name);
+	extern void SetBuildObjectCancelled(size_t index, bool cancelled);
+	extern void SetBuildObjectBound(size_t index, size_t axis, size_t end, float val);
+	extern void EndBuildObjects(size_t count);
+	extern void SetCurrentBuildObject(int index);
+	extern void JobResponseEnd();
 	extern bool IsSetupTab();
+	extern bool IsFilamentsTab();
+	extern void BeginFilamentList();
+	extern void AddFilament(const char *name);
+	extern void EndFilamentList(int errorCode);
+	extern void BedMeshReading();
+	extern void BedMeshData(const char *data, bool first);
+	extern void BedMeshFinished(int result);
+	extern void SetExtruderFilament(size_t extruder, const char *name);
 	extern void Tick();
 	extern void Spin();
 	extern void PrintStarted();

@@ -25,6 +25,10 @@ extern void TouchBeep();
 extern void ErrorBeep();
 extern void CalibrateTouch();
 extern void RequestGpOutName(size_t outputIndex);
+extern void RequestFilamentList();
+extern void RequestExtruderFilaments();
+extern void RequestBedMesh();
+extern void ReloadBedMeshWhenIdle();
 
 // Functions called from module UserInterface to manipulate non-volatile settings and associated hardware
 extern void FactoryReset();

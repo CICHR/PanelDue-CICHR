@@ -33,6 +33,7 @@ public:
 	void ChangeLetter(const size_t index);
 
 	void UpdateData(const char *data);
+	const char *GetValueText() const { return valueText.c_str(); }
 	void ProcessOkButton();
 	void ProcessChoice(uint32_t choice);
 

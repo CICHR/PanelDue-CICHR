@@ -15,6 +15,7 @@
 
 #define DEBUG 0
 #include "Debug.hpp"
+#include <UI/DisplaySize.hpp>
 
 const size_t MaxArrayNesting = 6;
 
@@ -246,7 +247,14 @@ namespace SerialIo
 	}
 
 	// Receive data processing
-	const size_t rxBufsize = 8192;
+	// The main loop empties this as data arrives, so it only has to cover the longest pause
+	// (a full-screen redraw). An overflow drops one line and the panel polls again.
+	// PanelDue v2 5"/7" (48 KB SRAM with the 800x480 UI) keep 3 KB, about half a second at 57600 baud.
+#if !SAM4S && DISPLAY_X == 800
+	const size_t rxBufsize = 3072;
+#else
+	const size_t rxBufsize = 4096;
+#endif
 	static volatile char rxBuffer[rxBufsize];
 	static volatile size_t nextIn = 0;
 	static size_t nextOut = 0;
@@ -280,7 +288,12 @@ namespace SerialIo
 
 	// fieldId is the name of the field being received. A '^' character indicates the position of an _ecv_array index, and a ':' character indicates a field separator.
 	String<150> fieldId;
+#if SAM4S
+	// M36.2 height map fragments: up to 1022 characters of lines plus one space per line end (68 short lines)
+	String<1092> fieldVal;
+#else
 	String<1028> fieldVal;
+#endif
 	size_t arrayIndices[MaxArrayNesting];
 	size_t arrayDepth = 0;
 

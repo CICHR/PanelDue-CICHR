@@ -31,6 +31,10 @@ void InitMemory()
 	}
 }
 
+// The heap grows up from the end of static data towards the stack at the top of RAM.
+// Keep this much free for the stack at run time (JSON parsing, printf and redraws).
+const size_t StackReserve = 2048;
+
 void* operator new(size_t objsize)
 {
 	if (heap == nullptr)
@@ -38,8 +42,17 @@ void* operator new(size_t objsize)
 		heap = (unsigned char *)&_end;
 	}
 
+	const size_t size = (objsize + 3) & (~3);
+	register const unsigned char* stack_ptr asm ("sp");
+	if (heap + size + StackReserve > stack_ptr)
+	{
+		// Without this check the allocation silently overwrites the stack and the panel
+		// resets in a loop with a garbage screen.
+		OutOfMemory((size_t)(heap + size + StackReserve - stack_ptr));
+	}
+
 	void *prev_heap = heap;
-	heap += (objsize + 3) & (~3);
+	heap += size;
 	return prev_heap;
 }
 

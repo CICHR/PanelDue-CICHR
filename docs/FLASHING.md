@@ -1,4 +1,4 @@
-# Flashing PanelDue CICHR v1.0.0
+# Flashing PanelDue CICHR v1.1.0
 
 Always use firmware built for the exact PanelDue target. A wrong target can give a blank or unusable display and may require bootloader recovery.
 
@@ -7,13 +7,13 @@ Always use firmware built for the exact PanelDue target. A wrong target can give
 For normal use choose the file without `-nologo`:
 
 ```text
-PanelDue-CICHR-v1.0.0-<target>.bin
+PanelDue-CICHR-v1.1.0-<target>.bin
 ```
 
 Example:
 
 ```text
-PanelDue-CICHR-v1.0.0-v3-5.0.bin
+PanelDue-CICHR-v1.1.0-v3-5.0.bin
 ```
 
 This file contains the application and the correct boot splash for the selected display resolution.
@@ -21,7 +21,7 @@ This file contains the application and the correct boot splash for the selected 
 ## No-logo file
 
 ```text
-PanelDue-CICHR-v1.0.0-<target>-nologo.bin
+PanelDue-CICHR-v1.1.0-<target>-nologo.bin
 ```
 
 This is the application image without appended splash data. It is useful for development and custom flash workflows. It is not a different feature set.

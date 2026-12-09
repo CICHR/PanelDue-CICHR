@@ -29,6 +29,7 @@
 #include <General/StringFunctions.h>
 
 #include "Configuration.hpp"
+#include "Version.hpp"
 #include <UI/UserInterfaceConstants.hpp>
 #include "FileManager.hpp"
 #include <UI/MessageLog.hpp>
@@ -114,6 +115,14 @@ UTouch touch(23, 24, 22, 21, 20);
 #define FETCH_HEAT			(1)
 #define FETCH_INPUTS		(0)
 #define FETCH_JOB			(1)
+
+// Filaments page: needs the 800x480 UI and the SAM4S RAM
+#if DISPLAY_X == 800 && SAM4S
+# define HAS_FILAMENT_PAGE	(1)
+#else
+# define HAS_FILAMENT_PAGE	(0)
+#endif
+#define HAS_MESH_VIEW		HAS_FILAMENT_PAGE		// bed mesh view, same targets
 #define FETCH_MOVE			(1)
 #define FETCH_NETWORK		(1)
 #define FETCH_SENSORS		(0)
@@ -240,6 +249,11 @@ enum ReceivedDataEvent
 	rcvM361ThumbnailNext,
 	rcvM361ThumbnailOffset,
 
+	rcvM362FragmentData,
+	rcvM362FragmentErr,
+	rcvM362FragmentNext,
+	rcvM362FragmentOffset,
+
 	// Keys for M409 response
 	rcvKey,
 	rcvFlags,
@@ -252,8 +266,10 @@ enum ReceivedDataEvent
 	rcvOMKeyHeat,
 	rcvOMKeyInputs,
 	rcvOMKeyJob,
+	rcvOMKeyJobBuild,
 	rcvOMKeyLimits,
 	rcvOMKeyMove,
+	rcvOMKeyMoveExtruders,
 	rcvOMKeyNetwork,
 	rcvOMKeyReply,
 	rcvOMKeyScanner,
@@ -282,6 +298,11 @@ enum ReceivedDataEvent
 	rcvHeatHeatersState,
 
 	// Keys for job response
+	rcvJobBuildCurrentObject,
+	rcvJobBuildObjectsCancelled,
+	rcvJobBuildObjectsName,
+	rcvJobBuildObjectsX,
+	rcvJobBuildObjectsY,
 	rcvJobDuration,
 	rcvJobFileFilename,
 	rcvJobFileSize,
@@ -305,6 +326,7 @@ enum ReceivedDataEvent
 	rcvMoveAxesVisible,
 	rcvMoveAxesWorkplaceOffsets,
 	rcvMoveExtrudersFactor,
+	rcvMoveExtrudersFilament,
 	rcvMoveKinematicsName,
 	rcvMoveSpeedFactor,
 	rcvMoveWorkplaceNumber,
@@ -404,6 +426,13 @@ static FieldTableEntry fieldTable[] =
 	{ rcvHeatHeatersStandby,			"heat:heaters^:standby" },
 	{ rcvHeatHeatersState,				"heat:heaters^:state" },
 
+	// M409 K"job.build" response
+	{ rcvJobBuildCurrentObject,			"job.build:currentObject" },
+	{ rcvJobBuildObjectsCancelled,		"job.build:objects^:cancelled" },
+	{ rcvJobBuildObjectsName,			"job.build:objects^:name" },
+	{ rcvJobBuildObjectsX,				"job.build:objects^:x^" },
+	{ rcvJobBuildObjectsY,				"job.build:objects^:y^" },
+
 	// M409 K"job" response
 	{ rcvJobFileFilename, 				"job:file:fileName" },
 	{ rcvJobFileSize, 					"job:file:size" },
@@ -427,6 +456,7 @@ static FieldTableEntry fieldTable[] =
 	{ rcvMoveAxesVisible, 				"move:axes^:visible" },
 	{ rcvMoveAxesWorkplaceOffsets, 		"move:axes^:workplaceOffsets^" },
 	{ rcvMoveExtrudersFactor, 			"move:extruders^:factor" },
+	{ rcvMoveExtrudersFilament,			"move.extruders^:filament" },		// M409 K"move.extruders" response
 	{ rcvMoveKinematicsName, 			"move:kinematics:name" },
 	{ rcvMoveSpeedFactor, 				"move:speedFactor" },
 	{ rcvMoveWorkplaceNumber, 			"move:workplaceNumber" },
@@ -522,6 +552,12 @@ static FieldTableEntry fieldTable[] =
 	{ rcvM361ThumbnailNext,				"thumbnail:next" },
 	{ rcvM361ThumbnailOffset,			"thumbnail:offset" },
 
+	// M36.2 response (height map fragment)
+	{ rcvM362FragmentData,				"fragment:data" },
+	{ rcvM362FragmentErr,				"fragment:err" },
+	{ rcvM362FragmentNext,				"fragment:next" },
+	{ rcvM362FragmentOffset,			"fragment:offset" },
+
 	// Push messages
 	{ rcvPushMessage,					"message" },
 	{ rcvPushResponse,					"resp" },
@@ -580,6 +616,14 @@ static struct Seq {
 #endif
 #if FETCH_JOB
 	{ .event = rcvOMKeyJob, .seqid = rcvSeqsJob, .lastSeq = 0, .state = SeqStateInit, .key = "job", .flags = "vp" },
+#if HAS_FILAMENT_PAGE
+	// move.extruders is flagged liveNotPanelDue in RRF; the Filaments page needs the loaded filament names
+	{ .event = rcvOMKeyMoveExtruders, .seqid = rcvSeqsMove, .lastSeq = 0, .state = SeqStateInit, .key = "move.extruders", .flags = "v" },
+#endif
+#if DISPLAY_X == 800
+	// job.build is flagged liveNotPanelDue in RRF, so it needs its own request without the "p" filter
+	{ .event = rcvOMKeyJobBuild, .seqid = rcvSeqsJob, .lastSeq = 0, .state = SeqStateInit, .key = "job.build", .flags = "v" },
+#endif
 #endif
 #if FETCH_SENSORS
 	{ .event = rcvOMKeySensors, .seqid = rcvSeqsSensors, .lastSeq = 0, .state = SeqStateInit, .key = "sensors", .flags = "vp" },
@@ -662,6 +706,67 @@ static void ResetSeqs()
 		seqs[i].state = SeqStateInit;
 	}
 }
+
+#if HAS_FILAMENT_PAGE
+static bool filamentListRequested = false;
+static uint32_t lastExtruderFilamentPoll = 0;
+
+void RequestFilamentList()
+{
+	filamentListRequested = true;
+}
+
+void RequestExtruderFilaments()
+{
+	for (Seq& seq : seqs)
+	{
+		if (seq.event == rcvOMKeyMoveExtruders && seq.state == SeqStateOk)
+		{
+			seq.state = SeqStateUpdate;
+		}
+	}
+}
+#else
+void RequestFilamentList() { }
+void RequestExtruderFilaments() { }
+#endif
+
+#if HAS_MESH_VIEW
+// heightmap.csv is read with M36.2 (RRF 3.6.1 and later), about 1 KB of whole lines per request
+static bool meshFetchActive = false;		// a read is in progress
+static bool meshFetchPending = false;		// send the next M36.2
+static uint32_t meshFetchOffset = 0, meshFragmentOffset = 0, meshRequestTime = 0;
+static bool meshReloadWhenIdle = false, meshSawBusy = false;
+static uint32_t meshReloadRequestTime = 0;
+static constexpr uint32_t MeshReplyTimeout = 5000;
+
+void RequestBedMesh()
+{
+	if (!meshFetchActive)
+	{
+		meshFetchActive = meshFetchPending = true;
+		meshFetchOffset = 0;
+		UI::BedMeshReading();
+	}
+}
+
+// After G29: read the new map once the printer has been busy and is idle again
+void ReloadBedMeshWhenIdle()
+{
+	meshReloadWhenIdle = true;
+	meshSawBusy = false;
+	meshReloadRequestTime = SystemTick::GetTickCount();
+}
+
+static void FinishBedMeshFetch(int result)
+{
+	meshFetchActive = meshFetchPending = false;
+	UI::BedMeshFinished(result);
+}
+#else
+void RequestBedMesh() { }
+void ReloadBedMeshWhenIdle() { }
+#endif
 
 void RequestGpOutName(size_t outputIndex)
 {
@@ -747,6 +852,30 @@ static void UpdatePollRate(bool idle)
 }
 
 // Initialise the LCD and user interface. The non-volatile data must be set up before calling this.
+// Out of RAM while creating the UI: say so on screen and stop here (the watchdog is kept
+// happy) instead of crashing into a reset loop with an uncleared, garbage display.
+[[noreturn]] void OutOfMemory(size_t shortBy)
+{
+	const Colour errorBack = UTFT::fromRGB(120, 20, 24);
+	lcd.fillScr(errorBack);
+	lcd.setFont(DEFAULT_FONT);
+	lcd.setColor(white);
+	lcd.setBackColor(errorBack);
+	lcd.setTransparentBackground(false);
+	lcd.setTextPos(20, 20);
+	lcd.printf("PanelDue CICHR %s: out of RAM", VERSION_TEXT);
+	lcd.setTextPos(20, 50);
+	lcd.printf("Short by %u bytes. Flash the previous firmware.", (unsigned int)shortBy);
+	if (backlight != nullptr)
+	{
+		backlight->SetState(BacklightStateNormal);
+	}
+	for (;;)
+	{
+		wdt_restart(WDT);
+	}
+}
+
 static void InitLcd()
 {
 	lcd.InitLCD(nvData.lcdOrientation, IS_24BIT, IS_ER);				// set up the LCD
@@ -1059,6 +1188,10 @@ static void EndReceivedMessage()
 
 	if (currentRespSeq != nullptr)
 	{
+		if (currentRespSeq->event == rcvOMKeyJobBuild && !outOfBuffers)
+		{
+			UI::JobResponseEnd();						// a null job.build result means no objects
+		}
 		currentRespSeq->state = outOfBuffers ? SeqStateError : SeqStateOk;
 		dbg("seq %s %d DONE\n", currentRespSeq->key, currentRespSeq->state);
 		currentRespSeq = nullptr;
@@ -1226,6 +1359,9 @@ static void ProcessReceivedValue(StringRef id, const char data[], const size_t i
 
 			// reset processing variables
 			switch (currentRespSeq->event) {
+			case rcvOMKeyJobBuild:
+				UI::BeginBuildObjects();
+				break;
 			case rcvOMKeyHeat:
 				lastBed = -1;
 				lastChamber = -1;
@@ -1388,6 +1524,38 @@ static void ProcessReceivedValue(StringRef id, const char data[], const size_t i
 		break;
 
 	// Job section
+	case rcvJobBuildCurrentObject:
+		{
+			int32_t obj;
+			UI::SetCurrentBuildObject(GetInteger(data, obj) ? (int)obj : -1);
+		}
+		break;
+
+	case rcvJobBuildObjectsCancelled:
+		{
+			bool b;
+			if (GetBool(data, b))
+			{
+				UI::SetBuildObjectCancelled(indices[0], b);
+			}
+		}
+		break;
+
+	case rcvJobBuildObjectsName:
+		UI::SetBuildObjectName(indices[0], data);
+		break;
+
+	case rcvJobBuildObjectsX:
+	case rcvJobBuildObjectsY:
+		{
+			float f;
+			if (GetFloat(data, f))				// null when the slicer gave no extent for the object
+			{
+				UI::SetBuildObjectBound(indices[0], (rde == rcvJobBuildObjectsX) ? 0 : 1, indices[1], f);
+			}
+		}
+		break;
+
 	case rcvJobDuration:
 		{
 			uint32_t duration;
@@ -1579,6 +1747,10 @@ static void ProcessReceivedValue(StringRef id, const char data[], const size_t i
 				UI::UpdateExtrusionFactor(indices[0], (int)((fval * 100.0f) + 0.5));
 			}
 		}
+		break;
+
+	case rcvMoveExtrudersFilament:
+		UI::SetExtruderFilament(indices[0], data);
 		break;
 
 	case rcvMoveKinematicsName:
@@ -2169,6 +2341,28 @@ static void ProcessReceivedValue(StringRef id, const char data[], const size_t i
 		}
 		break;
 
+#if HAS_MESH_VIEW
+	case rcvM362FragmentOffset:
+		if (!GetUnsignedInteger(data, meshFragmentOffset)) { meshFragmentOffset = 1; }
+		break;
+	case rcvM362FragmentData:
+		if (meshFetchActive) { UI::BedMeshData(data, meshFragmentOffset == 0); }
+		break;
+	case rcvM362FragmentNext:
+		if (!GetUnsignedInteger(data, meshFetchOffset)) { meshFetchOffset = 0; }
+		break;
+	case rcvM362FragmentErr:
+		if (meshFetchActive)
+		{
+			int32_t err = 1;
+			GetInteger(data, err);
+			if (err != 0) { FinishBedMeshFetch(1); }
+			else if (meshFetchOffset != 0) { meshFetchPending = true; }		// more to read
+			else { FinishBedMeshFetch(0); }
+		}
+		break;
+#endif
+
 	case rcvM361ThumbnailData:
 		thumbnailData.size = std::min(strlen(data), sizeof(thumbnailData.buffer));
 		memcpy(thumbnailData.buffer, data, thumbnailData.size);
@@ -2271,6 +2465,10 @@ static void ProcessArrayEnd(const char id[], const size_t indices[])
 	if (indices[0] == 0 && strcmp(id, "files^") == 0)
 	{
 		FileManager::BeginReceivingFiles();				// received an empty file list - need to tell the file manager about it
+	}
+	else if (strcasecmp(id, "job.build:objects^") == 0)
+	{
+		UI::EndBuildObjects(indices[0]);
 	}
 	else if (currentResponseType == rcvOMKeyHeat)
 	{
@@ -2744,6 +2942,27 @@ int main(void)
 		}
 #endif
 
+#if HAS_MESH_VIEW
+		// No fragment came back: older firmware does not know M36.2
+		if (meshFetchActive && !meshFetchPending && now - meshRequestTime > MeshReplyTimeout)
+		{
+			FinishBedMeshFetch(2);
+		}
+		// Re-read the map when the G29 we sent has finished
+		if (meshReloadWhenIdle)
+		{
+			const OM::PrinterStatus st = GetStatus();
+			if (st != OM::PrinterStatus::idle)
+			{
+				meshSawBusy = true;
+			}
+			else if (meshSawBusy || now - meshReloadRequestTime > 15000)
+			{
+				meshReloadWhenIdle = false;
+				RequestBedMesh();
+			}
+		}
+#endif
 
 		if (!UI::IsSetupTab())
 		{
@@ -2757,6 +2976,9 @@ int main(void)
 					 && (  now > lastPollTime + printerPollInterval
 						 || !initialized
 						 || thumbnailCurrent.state == ThumbnailState::DataRequest
+#if HAS_MESH_VIEW
+						 || (meshFetchPending && initialized)
+#endif
 						)
 					)
 			{
@@ -2768,8 +2990,24 @@ int main(void)
 					lastPollTime = SystemTick::GetTickCount();
 					thumbnailCurrent.state = ThumbnailState::DataWait;
 				}
+#if HAS_MESH_VIEW
+				else if (meshFetchPending && initialized)
+				{
+					SerialIo::Sendf("M36.2 P\"heightmap.csv\" S%lu\n", (unsigned long)meshFetchOffset);
+					meshFetchPending = false;
+					lastPollTime = meshRequestTime = SystemTick::GetTickCount();
+				}
+#endif
 				else
 				{
+#if HAS_FILAMENT_PAGE
+					// Keep the loaded filaments fresh while the Filaments page is shown (load.g may take a while)
+					if (UI::IsFilamentsTab() && now - lastExtruderFilamentPoll > 3000)
+					{
+						lastExtruderFilamentPoll = now;
+						RequestExtruderFilaments();
+					}
+#endif
 					currentReqSeq = GetNextSeq(currentReqSeq);
 					if (currentReqSeq != nullptr)
 					{
@@ -2788,7 +3026,15 @@ int main(void)
 						}
 
 						bool sent = false;
-						if (OkToSend() && gpOutNameQueryInFlight < 0 && gpOutNameRequestMask != 0)
+#if HAS_FILAMENT_PAGE
+						if (OkToSend() && filamentListRequested)
+						{
+							filamentListRequested = false;
+							SerialIo::Sendf("M20 S2 P\"0:/filaments/\"\n");
+							sent = true;
+						}
+#endif
+						if (!sent && OkToSend() && gpOutNameQueryInFlight < 0 && gpOutNameRequestMask != 0)
 						{
 							for (size_t i = 0; i < 8; ++i)
 							{

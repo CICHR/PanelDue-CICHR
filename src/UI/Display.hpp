@@ -72,11 +72,12 @@ protected:
 	PixelNumber y, x;							// Coordinates of top left pixel, counting from the top left corner
 	PixelNumber width;							// number of pixels wide
 	Colour fcolour, bcolour;					// foreground and background colours
-	uint16_t changed : 1,
+	uint8_t changed : 1,
 			visible : 1,
 			underlined : 1,						// really belongs in class FieldWithText, but stored here to save space
 			border : 1,							// really belongs in class FieldWithText, but stored here to save space
 			textRows : 2;						// really belongs in class FieldWithText, but stored here to save space
+	TextAlignment align;						// FieldWithText only; stored here because the byte is free (saves 4 bytes per text field)
 
 	static LcdFont defaultFont;
 	static Colour defaultFcolour, defaultBcolour;
@@ -91,7 +92,6 @@ protected:
 	virtual void CheckEvent(PixelNumber x, PixelNumber y, int& bestError, ButtonPress& best) { UNUSED(x); UNUSED(y); UNUSED(bestError); UNUSED(best); }
 
 public:
-	Window * null parent;
 	DisplayField * null next;					// link to next field in list
 
 	virtual bool IsButton() const { return false; }
@@ -123,6 +123,7 @@ public:
 
 	static PixelNumber GetTextWidth(const char* _ecv_array s, PixelNumber maxWidth);						// find out how much width we need to print this text
 	static PixelNumber GetTextWidth(const char* _ecv_array s, PixelNumber maxWidth, size_t maxChars);	// find out how much width we need to print this text
+	static size_t FitChars(const char* _ecv_array s, PixelNumber maxWidth, bool& truncated);			// bytes of s that fit, leaving room for ".." if cut
 };
 
 class PopupWindow;
@@ -207,6 +208,7 @@ public:
 	ModernPanelField(PixelNumber py, PixelNumber px, PixelNumber pw, PixelNumber ph,
 			Colour fill, Colour border, uint8_t pradius = 12);
 	void Refresh(bool full, PixelNumber xOffset, PixelNumber yOffset) override;
+	void SetBorderColour(Colour c) { if (borderColour != c) { borderColour = c; changed = true; } }
 };
 
 class ColourGradientField : public DisplayField
@@ -229,7 +231,6 @@ public:
 class FieldWithText : public DisplayField
 {
 	LcdFont font;
-	TextAlignment align;
 
 protected:
 	PixelNumber GetHeight() const override;
@@ -237,8 +238,9 @@ protected:
 	virtual void PrintText() const = 0;
 
 	FieldWithText(PixelNumber py, PixelNumber px, PixelNumber pw, TextAlignment pa, bool withBorder, bool isUnderlined = false)
-		: DisplayField(py, px, pw), font(DisplayField::defaultFont), align(pa)
+		: DisplayField(py, px, pw), font(DisplayField::defaultFont)
 	{
+		align = pa;
 		underlined = isUnderlined;
 		border = withBorder;
 		textRows = 1;
@@ -390,6 +392,7 @@ protected:
 	Colour borderColour, gradColour, pressedBackColour, pressedGradColour;
 	event_t evt;								// event number that is triggered by touching this field
 	bool pressed;								// putting this here instead of in SingleButton saves 4 byes per button
+	PixelNumber customHeight;					// for text, icon and row buttons; 0 = automatic. Fills the padding here (saves 4 bytes per button)
 
 	ButtonBase(PixelNumber py, PixelNumber px, PixelNumber pw);
 	void DrawOutline(PixelNumber xOffset, PixelNumber yOffset, bool isPressed) const;
@@ -403,6 +406,7 @@ public:
 	virtual const char* null GetSParam(unsigned int index) const { UNUSED(index); return nullptr; }
 	virtual int GetIParam(unsigned int index) const { UNUSED(index); return 0; }
 	virtual void Press(bool p, int index) { UNUSED(p); UNUSED(index); }
+	virtual bool RedrawOnPress() const { return true; }		// false when a touch changes the field only through its event
 };
 
 class SingleButton : public ButtonBase
@@ -472,19 +476,33 @@ enum class VectorIcon : uint8_t
 	Stop,
 	Pause,
 	Play,
-	Close
+	Close,
+	Backspace,
+	Enter,
+	Shift,
+	Keyboard,
+	KeyboardHide,
+	Objects,
+	Quick,
+	MotorOff,
+	Edit,
+	Filament
 };
 
 class VectorIconButton : public SingleButton
 {
-	VectorIcon icon;
 	const char * _ecv_array null text;
+	const char * _ecv_array null intPrefix;		// printed before the integer value, e.g. "T"
 	LcdFont font;
-	PixelNumber height;
 	int val;
+	PixelNumber height;
+	Colour iconColour, chipColour;				// used when iconChip is set
+	VectorIcon icon;							// members ordered by size: no padding holes
 	bool printText;
 	bool showIcon;
 	bool useIntValue;
+	bool iconChip;								// title style: tinted icon chip on the left, text left-aligned
+	bool iconLeft;								// wide action button: glyph on the left, label to its right
 
 protected:
 	PixelNumber GetHeight() const override { return height; }
@@ -504,6 +522,10 @@ public:
 	void SetPrintText(bool enabled) { if (printText != enabled) { printText = enabled; changed = true; } }
 	void SetShowIcon(bool enabled) { if (showIcon != enabled) { showIcon = enabled; changed = true; } }
 	void SetHeight(PixelNumber newHeight) { if (height != newHeight) { height = newHeight; changed = true; } }
+	void SetIntPrefix(const char * _ecv_array null p) { if (intPrefix != p) { intPrefix = p; changed = true; } }
+	void SetIconChip(bool enabled) { if (iconChip != enabled) { iconChip = enabled; changed = true; } }
+	void SetIconLeft(bool enabled) { if (iconLeft != enabled) { iconLeft = enabled; changed = true; } }
+	void SetIconColours(Colour icon, Colour chip) { if (iconColour != icon || chipColour != chip) { iconColour = icon; chipColour = chip; changed = true; } }
 };
 
 // Interactive top-down XY work area used by the modern Move page. A touch is
@@ -532,10 +554,50 @@ public:
 	bool TouchToMachine(unsigned int packedTouch, float& px, float& py) const;
 };
 
+// Bounding box of one object in job.build.objects (machine coordinates, mm)
+struct ObjectBox
+{
+	float xMin, xMax, yMin, yMax;
+	bool valid;					// all four bounds known
+	bool cancelled;
+};
+
+// Cancel-objects map: the plate outline and every object's bounding box, seen from
+// above. The same field type shows the whole plate and a zoomed view around one object.
+// A touch selects the smallest object under the finger, or the nearest one within reach,
+// and reports its index in ButtonPress::index.
+class ObjectMapField : public ButtonBase
+{
+	PixelNumber height;
+	const ObjectBox *boxes;
+	size_t numBoxes;
+	float plateMinX, plateMaxX, plateMinY, plateMaxY;
+	float viewMinX, viewMaxX, viewMinY, viewMaxY;
+	int selected, current;
+	Colour plateColour, objectColour, selectedColour, selectedFill, currentColour, cancelledColour, cancelledFill;
+
+	// Map the view into the field, keeping the aspect ratio
+	void GetMapping(float& scale, int& ox, int& oy) const;
+
+protected:
+	PixelNumber GetHeight() const override { return height; }
+	void CheckEvent(PixelNumber tx, PixelNumber ty, int& bestError, ButtonPress& best) override;
+
+public:
+	ObjectMapField(PixelNumber py, PixelNumber px, PixelNumber pw, PixelNumber ph, event_t e,
+			Colour plate, Colour object, Colour sel, Colour selFill, Colour cur, Colour cancelled, Colour cancelledBg);
+	bool IsButton() const override { return true; }
+	void Refresh(bool full, PixelNumber xOffset, PixelNumber yOffset) override;
+	void SetObjects(const ObjectBox *b, size_t n) { boxes = b; numBoxes = n; changed = true; }
+	void SetPlate(float minX, float maxX, float minY, float maxY);
+	void SetView(float minX, float maxX, float minY, float maxY);
+	void SetSelected(int n) { if (selected != n) { selected = n; changed = true; } }
+	void SetCurrent(int n) { if (current != n) { current = n; changed = true; } }
+};
+
 class ButtonWithText : public SingleButton
 {
 	static LcdFont font;
-	PixelNumber customHeight = 0;
 
 protected:
 	PixelNumber GetHeight() const override;
@@ -577,7 +639,6 @@ public:
 class ButtonRowWithText : public ButtonRow
 {
 	static LcdFont font;
-	PixelNumber customHeight = 0;
 
 protected:
 	PixelNumber GetHeight() const override;
@@ -691,7 +752,6 @@ class IconButton : public SingleButton
 
 protected:
 	Icon icon;
-	PixelNumber customHeight = 0;
 	PixelNumber GetHeight() const override { return customHeight != 0 ? customHeight : GetIconHeight(icon) + 2 * iconMargin + 2; }
 
 public:
@@ -833,6 +893,153 @@ public:
 	void Refresh(bool full, PixelNumber xOffset, PixelNumber yOffset) override;
 };
 
+// One tile of the Quick page: a fan/output with its percentage, an action or macro, or an empty "+" tile.
+// A single field per tile keeps the 4x4 page cheap in RAM.
+class QuickTileButton : public SingleButton
+{
+	PixelNumber height;
+	const char * _ecv_array null label;
+	LcdFont labelFont, valueFont;
+	int val;
+	VectorIcon icon;
+	uint8_t mode;
+
+protected:
+	PixelNumber GetHeight() const override { return height; }
+
+public:
+	enum : uint8_t { Empty = 0, Percent, Action };
+
+	QuickTileButton(PixelNumber py, PixelNumber px, PixelNumber pw, PixelNumber ph, LcdFont pLabelFont, LcdFont pValueFont)
+		: SingleButton(py, px, pw), height(ph), label(nullptr), labelFont(pLabelFont), valueFont(pValueFont),
+		  val(0), icon(VectorIcon::Plus), mode(Empty) {}
+
+	int GetValue() const { return val; }
+	void SetValue(int pv) { if (val != pv) { val = pv; changed = true; } }
+	void SetContent(uint8_t pMode, VectorIcon pIcon, const char * _ecv_array null pLabel)
+	{
+		if (mode != pMode || icon != pIcon || label != pLabel) { mode = pMode; icon = pIcon; label = pLabel; changed = true; }
+	}
+	void Refresh(bool full, PixelNumber xOffset, PixelNumber yOffset) override;
+};
+
+// Bed height map read from heightmap.csv with M36.2 (RepRapFirmware 3.6.1 and later).
+// Heights take one byte each: height = count * step. The step comes from the file's min and max
+// error, so a flat bed keeps micron resolution. Grids over 21 points per side are thinned.
+struct BedMesh
+{
+	static constexpr size_t MaxSide = 21;
+	static constexpr int8_t Unprobed = -128;
+
+	int8_t z[MaxSide * MaxSide];
+	uint8_t cols, rows;					// stored points per axis
+	float x0, y0, dx, dy;				// stored point (0, 0) and the spacing between stored points, mm
+	float step;							// mm per count
+	float lowest, highest, mean, deviation;
+	uint16_t probed;
+	bool valid;
+
+	bool Probed(size_t c, size_t r) const { return z[r * cols + c] != Unprobed; }
+	float Height(size_t c, size_t r) const { return (float)z[r * cols + c] * step; }
+};
+
+// The bed mesh seen from above as coloured cells, or as a 3D surface. The full view adds
+// statistics, a colour scale and buttons on the right; the compact view is the small
+// preview on a Home card. Touches report a cell index, or one of the commands below.
+class MeshViewField : public ButtonBase
+{
+public:
+	enum : int { CmdView = 1000, CmdRotate, CmdProbe, CmdLoad, CmdOpen };
+	static constexpr unsigned int NumButtons = 4;
+
+private:
+	PixelNumber height;
+	const BedMesh *mesh;
+	const char * _ecv_array status;		// shown instead of the map, e.g. while reading
+	int16_t selected;
+	int16_t drawnSelected;				// selection on the screen, for redrawing just two cells
+	uint32_t drawnKey;					// MeshKey() of what is on the screen
+	uint8_t rotation;					// 3D view: quarter turns
+	bool compact, view3d;
+	bool selectionOnly;					// only the selection changed since the last draw
+	Colour pageBack, mapBack, accent;
+
+	void Invalidate() { changed = true; selectionOnly = false; }
+	uint32_t MeshKey() const;
+	int SelectionTop(int top) const;
+	void DrawSelection(int left, int top, bool clear) const;
+
+	int MapWidth() const { return compact ? (int)height : (int)width - 232; }
+	void MapScale(int mw, int mh, int& ox, int& oy, int& gw, int& gh) const;
+	void ButtonBox(unsigned int i, int& bx, int& by, int& bw, int& bh) const;
+	void Project(float u, float v, float h, int cx, int cy, float s, float zs, int& sx, int& sy) const;
+	void DrawTop(int left, int top, int mw, int mh, int onlyA = -2, int onlyB = -2) const;
+	void Draw3D(int left, int top, int mw, int mh) const;
+	void DrawSide(int left, int top) const;
+
+protected:
+	PixelNumber GetHeight() const override { return height; }
+	void CheckEvent(PixelNumber tx, PixelNumber ty, int& bestError, ButtonPress& best) override;
+
+public:
+	MeshViewField(PixelNumber py, PixelNumber px, PixelNumber pw, PixelNumber ph, event_t e, bool pCompact,
+				  Colour pPageBack, Colour pMapBack, Colour pAccent);
+	bool IsButton() const override { return true; }
+	int GetIParam(unsigned int index) const override { return (int)index; }
+	// Redraws only when the map, the statistics or the status text differ from what is shown
+	void SetMesh(const BedMesh *m, const char * _ecv_array null s) { mesh = m; status = s; if (MeshKey() != drawnKey) { Invalidate(); } }
+	void Select(int cell) { if (selected != cell) { selected = (int16_t)cell; if (!changed) { selectionOnly = true; } changed = true; } }
+	int GetSelected() const { return selected; }
+	void Toggle3D() { view3d = !view3d; Invalidate(); }
+	void Rotate() { rotation = (rotation + 1) & 3; Invalidate(); }
+	bool RedrawOnPress() const override { return false; }	// the view changes only through its event; a redraw on touch and release would flash the map
+	bool Is3D() const { return view3d; }
+	void Refresh(bool full, PixelNumber xOffset, PixelNumber yOffset) override;
+	static Colour HeightColour(float t, bool& dark);	// t from -1 (low, blue) to +1 (high, red)
+};
+
+// Filaments page body in one field: tool rows on the left ("T0: PLA"), filament names on the right.
+// A touch on row n gives index n, on filament n gives FilamentBase + n.
+class FilamentPageField : public ButtonBase
+{
+public:
+	static constexpr size_t MaxRows = 6;
+	static constexpr size_t MaxNames = 12;
+	static constexpr int FilamentBase = 100;
+
+private:
+	PixelNumber height;
+	PixelNumber rowWidth;
+	const char * _ecv_array rowLoaded[MaxRows];
+	const char * _ecv_array names[MaxNames];
+	int8_t rowTool[MaxRows];
+	uint8_t numRows, numNames, selected;
+	int8_t loaded;
+	Colour pageBack, accent;
+
+	int Pitch() const { return (int)height / (int)MaxRows; }		// six rows of boxes fill the field
+	void RowBox(size_t i, int& x, int& y, int& w, int& h) const;
+	void NameBox(size_t i, int& x, int& y, int& w, int& h) const;
+
+protected:
+	PixelNumber GetHeight() const override { return height; }
+	void CheckEvent(PixelNumber tx, PixelNumber ty, int& bestError, ButtonPress& best) override;
+
+public:
+	FilamentPageField(PixelNumber py, PixelNumber px, PixelNumber pw, PixelNumber ph, PixelNumber pRowWidth,
+					  event_t e, Colour pPageBack, Colour pAccent);
+	bool IsButton() const override { return true; }
+	int GetIParam(unsigned int index) const override { return (int)index; }
+	void SetRow(size_t i, int tool, const char * _ecv_array pLoaded) { if (i < MaxRows) { rowTool[i] = (int8_t)tool; rowLoaded[i] = pLoaded; } }
+	void SetName(size_t i, const char * _ecv_array name) { if (i < MaxNames) { names[i] = name; } }
+	// Text behind the pointers may have changed, so always redraw
+	void SetCounts(size_t pRows, size_t pSelected, size_t pNames, int pLoaded)
+	{
+		numRows = (uint8_t)pRows; selected = (uint8_t)pSelected; numNames = (uint8_t)pNames; loaded = (int8_t)pLoaded; changed = true;
+	}
+	void Refresh(bool full, PixelNumber xOffset, PixelNumber yOffset) override;
+};
+
 // One compact field implements the whole Home-slot source picker, avoiding
 // 17 separate button allocations on the memory-constrained PanelDue v3.
 class HomeSlotPickerField : public ButtonBase
@@ -845,21 +1052,39 @@ class HomeSlotPickerField : public ButtonBase
 	const char* fanLabels[8];
 	const char* outputLabels[8];
 	const char* macroLabels[8];
+	const uint8_t* heaterDesc;
+	const char* const* topLabels;
+	uint8_t topCount;
+	uint8_t topBase;
+	uint8_t extraConfig;					// optional choice after the top row items, 0 = none
+	const char * _ecv_array null extraLabel;
+	bool browse;
+
+	unsigned int TopItems() const { return topCount + ((extraConfig != 0) ? 1u : 0u); }
+
+	static constexpr unsigned int MaxTopChoices = 7;
 
 	unsigned int CountBits(uint8_t mask) const;
+	unsigned int GroupCount(unsigned int group) const;
+	bool GroupHas(unsigned int group, unsigned int index) const;
 	uint8_t ConfigForChoice(unsigned int choice) const;
+	void TopRowButton(unsigned int index, PixelNumber& bx, PixelNumber& bw) const;
+	void PrintTopLabel(unsigned int index) const;
 
 protected:
 	PixelNumber GetHeight() const override { return height; }
 	void CheckEvent(PixelNumber tx, PixelNumber ty, int& bestError, ButtonPress& best) override;
 
 public:
+	static constexpr uint8_t BrowseMacros = 0xFF;		// choice result: pick a macro from any folder
+
 	HomeSlotPickerField(PixelNumber py, PixelNumber px, PixelNumber pw, PixelNumber ph, event_t e);
 	bool IsButton() const override { return true; }
 	int GetIParam(unsigned int index) const override;
 	void SetSelected(uint8_t value) { if (selected != value) { selected = value; changed = true; } }
 	void SetAvailability(uint8_t fans, uint8_t outputs, uint8_t macros = 0)
 	{
+		macros &= 0x7F;		// seven root macros plus the Browse button fill two rows
 		if (fanMask != fans || outputMask != outputs || macroMask != macros) { fanMask = fans; outputMask = outputs; macroMask = macros; changed = true; }
 	}
 	void SetFanLabel(size_t index, const char* label)
@@ -873,6 +1098,26 @@ public:
 	void SetMacroLabel(size_t index, const char* label)
 	{
 		if (index < 8 && macroLabels[index] != label) { macroLabels[index] = label; changed = true; }
+	}
+	// desc: 0x00..0x7F tool number, 0x80 | n bed n, 0xC0 | n chamber n, plus 0x20 when there are several
+	void EnableBrowse(bool enabled) { if (browse != enabled) { browse = enabled; changed = true; } }
+	void SetExtra(uint8_t config, const char * _ecv_array null label) { extraConfig = config; extraLabel = label; changed = true; }
+	void SetHeaters(const uint8_t* desc, size_t count)
+	{
+		heaterDesc = desc;
+		topLabels = nullptr;
+		topBase = 0x40;
+		topCount = (uint8_t)((count < MaxTopChoices) ? count : MaxTopChoices);
+		changed = true;
+	}
+	// Fixed actions for the Quick page top row; choice n gives 0x60 | n
+	void SetActions(const char* const* labels, size_t count)
+	{
+		heaterDesc = nullptr;
+		topLabels = labels;
+		topBase = 0x60;
+		topCount = (uint8_t)((count < MaxTopChoices) ? count : MaxTopChoices);
+		changed = true;
 	}
 	void Refresh(bool full, PixelNumber xOffset, PixelNumber yOffset) override;
 };
@@ -958,6 +1203,7 @@ public:
 class DrawDirect: public DisplayField
 {
 	PixelNumber height;
+	Window * null parent;						// window it is drawn in: DrawRect paints straight to the screen
 
 	typedef void (*RefreshNotify)(bool full, bool changed);
 
@@ -965,10 +1211,12 @@ class DrawDirect: public DisplayField
 
 public:
 	DrawDirect(PixelNumber py, PixelNumber px, PixelNumber ph, PixelNumber pw, RefreshNotify pRefreshNotify)
-		: DisplayField(py, px, pw), height(ph)
+		: DisplayField(py, px, pw), height(ph), parent(nullptr)
 	{
 		refreshNotify = pRefreshNotify;
 	}
+
+	void SetParent(Window *w) { parent = w; }
 
 	PixelNumber GetHeight() const { return height; }
 	PixelNumber GetWidth() const { return width; }

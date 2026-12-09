@@ -82,7 +82,19 @@ enum Event : uint8_t
 	evEmergencyStop,
 
 	evJogZ,
-	evCloseAlert, evOkAlert, evChoiceAlert, evEditAlert
+	evCloseAlert, evOkAlert, evChoiceAlert, evEditAlert,
+
+	// Cancel objects (M486)
+	evObjectsPopup, evSelectObject, evObjectStep, evCancelObject,
+
+	// Quick page and macro files on slots
+	evTabQuick, evConfigureQuickSlot, evRunMacroRef, evQuickAction,
+
+	// Filaments page
+	evTabFilaments, evSelectFilamentTool, evPickFilament, evUnloadFilament,
+
+	// Bed mesh view
+	evMeshView, evProbeMesh
 };
 
 #endif /* SRC_UI_EVENTS_HPP_ */

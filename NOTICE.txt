@@ -1,4 +1,4 @@
-PanelDue CICHR v1.0.0
+PanelDue CICHR v1.1.0
 
 This software contains source derived from Duet3D PanelDueFirmware and bundled third-party components. Copyright and license notices for those components remain in their respective source files.
 

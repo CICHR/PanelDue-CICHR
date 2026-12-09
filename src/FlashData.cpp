@@ -1,5 +1,8 @@
 #include "FlashData.hpp"
 
+#include <cstddef>
+#include <cstring>
+
 
 #include "Hardware/Buzzer.hpp"
 #include "UI/UserInterface.hpp"
@@ -11,6 +14,56 @@
 #endif
 
 FlashData nvData, savedNvData;
+
+#if SAM4S
+MacroRefs macroRefs;
+bool macroRefsDirty = false;
+
+void MacroRefs::Clear()
+{
+	magic = magicVal;
+	hasG = 0;
+	spare = 0;
+	memset(path, 0, sizeof(path));
+}
+
+const char *MacroRefs::DisplayName(size_t n) const
+{
+	const char *name = path[n];
+	for (const char *p = path[n]; *p != 0; ++p)
+	{
+		if (*p == '/') { name = p + 1; }
+	}
+	return name;
+}
+
+int MacroRefs::Find(const char *relPath, bool withG) const
+{
+	for (size_t i = 0; i < Count; ++i)
+	{
+		if (path[i][0] != 0 && strcmp(path[i], relPath) == 0 && ((hasG & (1u << i)) != 0) == withG)
+		{
+			return (int)i;
+		}
+	}
+	return -1;
+}
+
+bool MacroRefs::Set(size_t n, const char *relPath, bool withG)
+{
+	if (n >= Count || strlen(relPath) >= Length) { return false; }
+	strcpy(path[n], relPath);
+	hasG = withG ? (uint16_t)(hasG | (1u << n)) : (uint16_t)(hasG & ~(1u << n));
+	macroRefsDirty = true;
+	return true;
+}
+
+// Settings and macro paths share the 512-byte user signature page
+static constexpr size_t SettingsWords = (offsetof(FlashData, dummy) - offsetof(FlashData, magic)) / sizeof(uint32_t);
+static constexpr size_t MacroRefsWords = sizeof(MacroRefs) / sizeof(uint32_t);
+static_assert(sizeof(MacroRefs) % sizeof(uint32_t) == 0, "MacroRefs must be a whole number of words");
+static_assert((SettingsWords + MacroRefsWords) * sizeof(uint32_t) <= 512, "Settings and macro paths too large for the user signature");
+#endif
 
 bool FlashData::IsValid() const
 {
@@ -37,6 +90,17 @@ bool FlashData::operator==(const FlashData& other)
 			break;
 		}
 	}
+#if SAM4S
+	for (size_t i = 0; i < NumQuickSlots; ++i)
+	{
+		if (quickSlotConfig[i] != other.quickSlotConfig[i])
+		{
+			homeSlotsEqual = false;
+			break;
+		}
+	}
+	if (quickSlotsMagic != other.quickSlotsMagic) { homeSlotsEqual = false; }
+#endif
 	return magic == other.magic
 		&& homeSlotsMagic == other.homeSlotsMagic
 		&& baudRate == other.baudRate
@@ -82,6 +146,12 @@ void FlashData::SetDefaults()
 	logLevel = MessageLog::LogLevel::Normal;
 	homeSlotsMagic = homeSlotsMagicVal;
 	for (uint8_t &slot : homeSlotConfig) { slot = 0; }
+#if SAM4S
+	quickSlotsMagic = quickSlotsMagicVal;
+	for (uint8_t &slot : quickSlotConfig) { slot = 0; }
+	macroRefs.Clear();
+	macroRefsDirty = true;
+#endif
 	magic = magicVal;
 }
 
@@ -90,7 +160,19 @@ void FlashData::Load()
 {
 	magic = 0xFFFFFFFF;				// to make sure we know if the read failed
 #if SAM4S
-	flash_read_user_signature(&(this->magic), (&(this->dummy) - reinterpret_cast<const char*>(&(this->magic)))/sizeof(uint32_t));
+	uint32_t page[SettingsWords + MacroRefsWords];
+	flash_read_user_signature(page, SettingsWords + MacroRefsWords);
+	memcpy(&(this->magic), page, SettingsWords * sizeof(uint32_t));
+	memcpy(&macroRefs, page + SettingsWords, sizeof(MacroRefs));
+	if (macroRefs.magic != MacroRefs::magicVal)
+	{
+		macroRefs.Clear();							// settings saved by older firmware: no macro paths yet
+	}
+	for (char (&p)[MacroRefs::Length] : macroRefs.path)
+	{
+		p[MacroRefs::Length - 1] = 0;
+	}
+	macroRefsDirty = false;
 #else
 	FlashStorage::read(0, &(this->magic), &(this->dummy) - reinterpret_cast<const char*>(&(this->magic)));
 #endif
@@ -100,8 +182,12 @@ void FlashData::Load()
 void FlashData::Save() const
 {
 #if SAM4S
+	uint32_t page[SettingsWords + MacroRefsWords];
+	memcpy(page, &(this->magic), SettingsWords * sizeof(uint32_t));
+	memcpy(page + SettingsWords, &macroRefs, sizeof(MacroRefs));
 	flash_erase_user_signature();
-	flash_write_user_signature(&(this->magic), (&(this->dummy) - reinterpret_cast<const char*>(&(this->magic)))/sizeof(uint32_t));
+	flash_write_user_signature(page, SettingsWords + MacroRefsWords);
+	macroRefsDirty = false;
 #else
 	FlashStorage::write(0, &(this->magic), &(this->dummy) - reinterpret_cast<const char*>(&(this->magic)));
 #endif
@@ -109,7 +195,11 @@ void FlashData::Save() const
 
 bool FlashData::IsSaveNeeded()
 {
+#if SAM4S
+	return nvData != savedNvData || macroRefsDirty;
+#else
 	return nvData != savedNvData;
+#endif
 }
 
 bool FlashData::SetColourScheme(uint8_t newColours)

@@ -19,9 +19,15 @@
 #undef max
 
 #if SAM4S
-// We have 64Kb SRAM on the SAM4S4B so we can support larger file lists
-constexpr size_t FileListSize = 4096;
-constexpr size_t MaxFiles = 200;
+// We have 64Kb SRAM on the SAM4S4B so we can support larger file lists.
+// Three lists are kept; 2.5 KB each holds 128 names of about 20 characters.
+constexpr size_t FileListSize = 2560;
+constexpr size_t MaxFiles = 128;
+#elif DISPLAY_X == 800
+// PanelDue v2 5"/7": 48 KB SRAM is not enough for the 800x480 UI with 100-name lists.
+// Three lists of 1.25 KB hold 64 names of about 20 characters (Tools/RamCheck measures the margin).
+constexpr size_t FileListSize = 1280;
+constexpr size_t MaxFiles = 64;
 #else
 // We have only 32Kb or 48Kb SRAM on the SAM3S2B or SAM3S4B
 constexpr size_t FileListSize = 2048;
@@ -350,7 +356,21 @@ namespace FileManager
 
 			fileIndices[newFileList].Sort([](auto a, auto b) -> bool { return StringGreaterThan(a, b); });		// put the index in alphabetical order
 
-			if (card0 && temp.EqualsIgnoreCase("macros"))
+			if (card0 && temp.EqualsIgnoreCase("filaments"))
+			{
+				// Filaments page: each subfolder of /filaments is one filament
+				const FileListIndex& index = fileIndices[newFileList];
+				UI::BeginFilamentList();
+				for (size_t n = 0; n < index.Size(); ++n)
+				{
+					if (index[n][0] == '*')
+					{
+						UI::AddFilament(index[n] + 1);
+					}
+				}
+				UI::EndFilamentList(errorCode);
+			}
+			else if (card0 && temp.EqualsIgnoreCase("macros"))
 			{
 				macroFilesList.Reload(newFileList, fileDirectoryName, errorCode);
 				if (i + 1 >= fileDirectoryName.strlen())				// if in root of /macros

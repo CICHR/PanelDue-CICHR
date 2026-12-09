@@ -1279,7 +1279,7 @@ const StringTable LanguageTables[] =
 		"Зберегти налашт.",
 		"Скинути налашт.",
 		"Зберегти & Перезавантажити",
-		"Вичерпаний час очікування на інформацію ",          // note space at end
+		"Тайм-аут інформації ",          // note space at end (the full phrase was 451 px, the 800x480 Settings button has 330 px)
 		"Заставка ",           // note space at end
 		"Мікрокрок ",            // note space at end
 		"Подача ",            // note space at end
@@ -1390,8 +1390,8 @@ const StringTable LanguageTables[] =
 		"обдув ",               // note space at end
 		"Оставшееся время: ",
 		"Файл ",              // note space at end
-		", Файл ",            // note space at end
-		", Филамент ",             // note space at end
+		"Файл ",            // note space at end
+		"Филамент ",             // note space at end
 		"Слайсер ",
 		"-",
 		"Пауза",

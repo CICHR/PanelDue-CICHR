@@ -55,56 +55,85 @@ static const Colour
 	modernStandby   = UTFT::fromRGB(70, 59, 39),
 	modernTune      = UTFT::fromRGB(41, 78, 66);
 
+// Palette (also used by preview/style.css). Flat surfaces, one green
+// accent, heater state carried by icon colour instead of filled rows.
+static const Colour
+	uiBg          = UTFT::fromRGB(14, 15, 17),       // #0E0F11
+	uiRail        = UTFT::fromRGB(20, 21, 24),       // #141518
+	uiSurface     = UTFT::fromRGB(27, 29, 33),       // #1B1D21 cards
+	uiSurface2    = UTFT::fromRGB(37, 40, 45),       // #25282D chips, inner buttons
+	uiBorder      = UTFT::fromRGB(42, 45, 51),       // #2A2D33 barely-visible outline
+	uiPressed     = UTFT::fromRGB(53, 58, 65),       // #353A41
+	uiText        = UTFT::fromRGB(242, 243, 245),    // #F2F3F5
+	uiTextDim     = UTFT::fromRGB(166, 171, 179),    // #A6ABB3
+	uiTextFaint   = UTFT::fromRGB(111, 117, 126),    // #6F757E
+	uiAccent      = UTFT::fromRGB(47, 191, 113),     // #2FBF71
+	uiAccentBg    = UTFT::fromRGB(22, 48, 31),       // #16301F
+	uiHeat        = UTFT::fromRGB(255, 138, 61),     // #FF8A3D
+	uiHeatBg      = UTFT::fromRGB(59, 36, 20),       // #3B2414
+	uiCool        = UTFT::fromRGB(78, 164, 245),     // #4EA4F5
+	uiCoolBg      = UTFT::fromRGB(20, 42, 64),       // #142A40
+	uiWarn        = UTFT::fromRGB(242, 163, 58),     // #F2A33A
+	uiWarnBg      = UTFT::fromRGB(58, 42, 18),       // #3A2A12
+	uiRed         = UTFT::fromRGB(229, 72, 77),      // #E5484D
+	uiRedBg       = UTFT::fromRGB(58, 26, 28);       // #3A1A1C
+
 const ColourScheme colourSchemes[] =
 {
-	// Default dark/blue colour scheme. Slot 0 is used after a factory reset.
-	// the new appearance immediately.
+	// Default: dark graphite with green accent. Slot 0 is used after a factory reset.
 	{
 		.index = 0,
 		.pal = IconPaletteDark,
 
-		.titleBarTextColour = modernText,
-		.titleBarBackColour = UTFT::fromRGB(21, 22, 26),
-		.labelTextColour = modernTextDim,
-		.infoTextColour = modernText,
-		.infoBackColour = modernSurface,
-		.defaultBackColour = modernBg,
-		.activeBackColour = modernHeat,
-		.standbyBackColour = modernStandby,
-		.tuningBackColour = modernTune,
-		.errorTextColour = modernText,
-		.errorBackColour = modernDangerDim,
+		.titleBarTextColour = uiText,
+		.titleBarBackColour = uiRail,
+		.labelTextColour = uiTextDim,
+		.infoTextColour = uiText,
+		.infoBackColour = uiSurface,
+		.defaultBackColour = uiBg,
+		.activeBackColour = uiHeatBg,
+		.standbyBackColour = uiCoolBg,
+		.tuningBackColour = uiWarnBg,
+		.errorTextColour = uiText,
+		.errorBackColour = uiRedBg,
 
-		.popupBorderColour = modernBorder,
-		.popupBackColour = modernSurface,
-		.popupTextColour = modernText,
-		.popupButtonTextColour = modernText,
-		.popupButtonBackColour = modernSurface2,
-		.popupInfoTextColour = modernText,
-		.popupInfoBackColour = modernBg,
+		.popupBorderColour = uiBorder,
+		.popupBackColour = uiSurface,
+		.popupTextColour = uiText,
+		.popupButtonTextColour = uiText,
+		.popupButtonBackColour = uiSurface2,
+		.popupInfoTextColour = uiText,
+		.popupInfoBackColour = uiBg,
 
-		.alertPopupBackColour = modernSurface,
-		.alertPopupTextColour = modernText,
+		.alertPopupBackColour = uiSurface,
+		.alertPopupTextColour = uiText,
 
-		.buttonTextColour = modernText,
-		.buttonPressedTextColour = modernText,
-		.buttonTextBackColour = modernSurface,
-		.buttonImageBackColour = modernSurface,
+		.buttonTextColour = uiText,
+		.buttonPressedTextColour = uiText,
+		.buttonTextBackColour = uiSurface,
+		.buttonImageBackColour = uiSurface,
 		.buttonGradColour = 0,
-		.buttonPressedBackColour = UTFT::fromRGB(82, 86, 94),
+		.buttonPressedBackColour = uiPressed,
 		.buttonPressedGradColour = 0,
-		.buttonBorderColour = modernBorder,
-		.homedButtonBackColour = UTFT::fromRGB(24, 92, 75),
-		.notHomedButtonBackColour = UTFT::fromRGB(86, 66, 25),
-		.pauseButtonBackColour = UTFT::fromRGB(116, 77, 17),
-		.resumeButtonBackColour = UTFT::fromRGB(20, 111, 79),
-		.resetButtonBackColour = modernDangerDim,
+		.buttonBorderColour = uiBorder,
+		.homedButtonBackColour = uiAccentBg,
+		.notHomedButtonBackColour = uiWarnBg,
+		.pauseButtonBackColour = uiWarnBg,
+		.resumeButtonBackColour = uiAccentBg,
+		.resetButtonBackColour = uiRedBg,
 
-		.progressBarColour = UTFT::fromRGB(138, 144, 154),
-		.progressBarBackColour = modernSurface2,
+		.progressBarColour = uiAccent,
+		.progressBarBackColour = uiSurface2,
 
-		.stopButtonTextColour = modernText,
-		.stopButtonBackColour = modernDanger
+		.stopButtonTextColour = uiText,
+		.stopButtonBackColour = uiRed,
+
+		.accentColour = uiAccent,
+		.heaterActiveColour = uiHeat,
+		.heaterStandbyColour = uiCool,
+		.heaterTuningColour = uiWarn,
+		.heaterFaultColour = uiRed,
+		.heaterOffColour = uiTextFaint
 	},
 
 	// Modern blue variant.
@@ -153,7 +182,14 @@ const ColourScheme colourSchemes[] =
 		.progressBarBackColour = UTFT::fromRGB(21, 46, 49),
 
 		.stopButtonTextColour = modernText,
-		.stopButtonBackColour = modernDanger
+		.stopButtonBackColour = modernDanger,
+
+		.accentColour = UTFT::fromRGB(0, 170, 184),
+		.heaterActiveColour = uiHeat,
+		.heaterStandbyColour = uiCool,
+		.heaterTuningColour = uiWarn,
+		.heaterFaultColour = uiRed,
+		.heaterOffColour = modernTextDim
 	},
 
 	// Modern graphite / green variant.
@@ -202,7 +238,14 @@ const ColourScheme colourSchemes[] =
 		.progressBarBackColour = UTFT::fromRGB(25, 39, 31),
 
 		.stopButtonTextColour = modernText,
-		.stopButtonBackColour = modernDanger
+		.stopButtonBackColour = modernDanger,
+
+		.accentColour = UTFT::fromRGB(36, 160, 90),
+		.heaterActiveColour = uiHeat,
+		.heaterStandbyColour = uiCool,
+		.heaterTuningColour = uiWarn,
+		.heaterFaultColour = uiRed,
+		.heaterOffColour = modernTextDim
 	}
 };
 

@@ -28,6 +28,32 @@ struct FlashData;
 
 extern FlashData nvData, savedNvData;
 
+#if SAM4S
+// Macro files used by Home and Quick slots (slot config 0x50 | n). Paths are relative to the macros
+// folder and stored without a trailing ".g" (hasG remembers it). There is one RAM copy; FlashData::Save
+// writes it into the same flash page, right after the settings.
+struct MacroRefs
+{
+	static constexpr size_t Count = 12;
+	static constexpr size_t Length = 32;
+	static constexpr uint32_t magicVal = 0x3146524D;	// "MRF1"
+
+	uint32_t magic;
+	uint16_t hasG;
+	uint16_t spare;
+	char path[Count][Length];
+
+	void Clear();
+	bool IsValid(size_t n) const { return n < Count && path[n][0] != 0; }
+	const char *DisplayName(size_t n) const;			// file name without folder and ".g"
+	int Find(const char *relPath, bool withG) const;
+	bool Set(size_t n, const char *relPath, bool withG);
+};
+
+extern MacroRefs macroRefs;
+extern bool macroRefsDirty;
+#endif
+
 
 struct FlashData
 {
@@ -61,8 +87,17 @@ struct FlashData
 	static constexpr uint16_t homeSlotsMagicVal = 0x48A5;
 	uint16_t homeSlotsMagic;
 	// 0x00 = automatic/empty, 0x10..0x17 = FAN0..FAN7,
-	// 0x20..0x27 = OUT0..OUT7, 0x30..0x37 = root macro 0..7.
+	// 0x20..0x27 = OUT0..OUT7, 0x30..0x37 = root macro 0..7,
+	// 0x40..0x4B = heater card 0..11 (bed, tools, chamber in automatic order),
+	// 0x50..0x5B = macro file n in MacroRefs (SAM4S only).
 	uint8_t homeSlotConfig[12];
+#if SAM4S
+	// Quick page tiles: 0x00 empty, 0x1n fan, 0x2n output, 0x5n macro file, 0x6n built-in action
+	static constexpr uint16_t quickSlotsMagicVal = 0x5143;
+	static constexpr size_t NumQuickSlots = 16;
+	uint16_t quickSlotsMagic;
+	uint8_t quickSlotConfig[NumQuickSlots];
+#endif
 	alignas(4) char dummy;								// must be at a multiple of 4 bytes from the start because flash is read/written in whole dwords
 
 	FlashData() : magic(muggleVal) { SetDefaults(); }
@@ -128,7 +163,7 @@ struct FlashData
 		const uint8_t v = homeSlotConfig[slot];
 		const uint8_t kind = v & 0xF0;
 		const uint8_t index = v & 0x0F;
-		return (v == 0 || ((kind == 0x10 || kind == 0x20 || kind == 0x30) && index < 8)) ? v : 0;
+		return (v == 0 || ((kind == 0x10 || kind == 0x20 || kind == 0x30) && index < 8) || ((kind == 0x40 || kind == 0x50) && index < 12) || kind == 0x60) ? v : 0;
 	}
 	void SetHomeSlotConfig(size_t slot, uint8_t value)
 	{
@@ -140,6 +175,27 @@ struct FlashData
 		}
 		homeSlotConfig[slot] = value;
 	}
+
+#if SAM4S
+	uint8_t GetQuickSlotConfig(size_t slot) const
+	{
+		if (slot >= NumQuickSlots || quickSlotsMagic != quickSlotsMagicVal) { return 0; }
+		const uint8_t v = quickSlotConfig[slot];
+		const uint8_t kind = v & 0xF0;
+		const uint8_t index = v & 0x0F;
+		return (v == 0 || ((kind == 0x10 || kind == 0x20) && index < 8) || (kind == 0x50 && index < 12) || kind == 0x60) ? v : 0;
+	}
+	void SetQuickSlotConfig(size_t slot, uint8_t value)
+	{
+		if (slot >= NumQuickSlots) { return; }
+		if (quickSlotsMagic != quickSlotsMagicVal)
+		{
+			quickSlotsMagic = quickSlotsMagicVal;
+			for (uint8_t &v : quickSlotConfig) { v = 0; }
+		}
+		quickSlotConfig[slot] = value;
+	}
+#endif
 
 };
 

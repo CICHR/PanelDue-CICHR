@@ -8,7 +8,7 @@
 #ifndef SRC_VERSION_HPP_
 #define SRC_VERSION_HPP_
 
-#define VERSION_MAIN		"1.0.0"
+#define VERSION_MAIN		"1.1.0"
 
 #ifdef SUPPORT_ENCODER
 # define VERSION_ENCODER	"+enc"

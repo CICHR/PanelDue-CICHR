@@ -87,7 +87,7 @@ const PixelNumber navButtonHeight = 74;
 const PixelNumber navButtonGap = 5;
 const PixelNumber navButtonTop = 4;
 const PixelNumber topBarHeight = 56;
-const PixelNumber statusFieldWidth = 180;
+const PixelNumber statusFieldWidth = 240;	// fits the longest status ("Завантаження прошивки", 237 px)
 const PixelNumber globalStopWidth = 164;
 const PixelNumber globalStopLeft = DisplayX - statusFieldWidth - 14 - globalStopWidth - 8;
 const PixelNumber bedColumn = mainContentLeft + 120;
@@ -98,13 +98,23 @@ const PixelNumber moveButtonRowSpacing = 20;
 const PixelNumber extrudeButtonRowSpacing = 20;
 const PixelNumber fileButtonRowSpacing = 12;
 const PixelNumber keyboardButtonRowSpacing = 5;
-// Console keyboard uses finger-sized keys without changing the
-// legacy popup keyboard used by editable RRF dialogs.
-const PixelNumber consoleKeyboardY = 244;
-const PixelNumber consoleKeyHeight = 36;
-const PixelNumber consoleKeyWidth = 46;
-const PixelNumber consoleKeyHStep = 50;
-const PixelNumber consoleKeyVStep = 41;
+// Keyboard (Console page and the M291 value editor): 5 rows of
+// 53x42 keys, full-width rows like a phone keyboard, big Enter bottom right.
+const PixelNumber kbKeyWidth = 53;
+const PixelNumber kbKeyHeight = 42;
+const PixelNumber kbKeyHStep = 57;
+const PixelNumber kbKeyVStep = 46;
+const PixelNumber kbKeyGap = kbKeyHStep - kbKeyWidth;
+const PixelNumber kbWidth = 12 * kbKeyHStep - kbKeyGap;			// 680
+const PixelNumber kbHeight = 5 * kbKeyVStep - (kbKeyVStep - kbKeyHeight);	// 226
+const PixelNumber kbHideWidth = 80;								// bottom row: hide, up, down, space, Enter
+const PixelNumber kbEnterWidth = 160;
+const PixelNumber kbSpaceWidth = kbWidth - kbHideWidth - 2 * kbKeyHStep - kbEnterWidth - 2 * kbKeyGap;
+const PixelNumber kbBarHeight = 42;								// command line above the keys
+const PixelNumber consoleKbLeft = mainContentLeft + (mainContentWidth - kbWidth)/2;
+const PixelNumber consoleKbTop = DisplayY - 6 - kbHeight;		// 248
+const PixelNumber consoleKbBottomRowY = consoleKbTop + 4 * kbKeyVStep;
+const PixelNumber consoleBarTop = consoleKbTop - kbKeyGap - kbBarHeight;
 
 const PixelNumber speedTextWidth = 105;
 const PixelNumber efactorTextWidth = 45;
@@ -203,7 +213,11 @@ const PixelNumber keyboardPopupWidth = fullPopupWidth;
 const PixelNumber keyButtonWidth = (keyboardPopupWidth - 2 * popupSideMargin)/16;
 const PixelNumber keyButtonHStep = (keyboardPopupWidth - 2 * popupSideMargin - keyButtonWidth)/12;
 const PixelNumber keyButtonVStep = buttonHeight + keyboardButtonRowSpacing;
+#if DISPLAY_X == 800
+const PixelNumber keyboardPopupHeight = 2 * keyboardTopMargin + kbBarHeight + kbKeyGap + kbHeight;
+#else
 const PixelNumber keyboardPopupHeight = (5 * keyButtonVStep) + (2 * keyboardTopMargin) + buttonHeight;
+#endif
 #if DISPLAY_X == 800
 const PixelNumber keyboardPopupY = DisplayY - keyboardPopupHeight;
 #else
@@ -225,7 +239,9 @@ const PixelNumber MacroListPopupWidth = fullPopupWidth;
 const PixelNumber MacroListPopupHeight = ((NumMacroRows + 1) * buttonHeight) + (NumMacroRows * fileButtonRowSpacing) + (2 * popupTopMargin);
 
 #if DISPLAY_X == 800
-const unsigned int numMessageRows = (consoleKeyboardY - firstMessageRow - 8)/rowTextHeight;
+// All rows are shown when the keyboard is hidden; only the newest rows fit above it
+const unsigned int numMessageRows = (consoleKbBottomRowY - firstMessageRow - 6)/rowTextHeight;
+const unsigned int numMessageRowsWithKeyboard = (consoleBarTop - firstMessageRow - 4)/rowTextHeight;
 #else
 const unsigned int numMessageRows = (rowTabs - margin - rowHeight)/rowTextHeight;
 #endif
